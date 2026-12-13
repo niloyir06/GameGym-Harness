@@ -38,10 +38,13 @@ def build_phase_b_docker_cmd(
     max_minutes: int,
     custom_cmd: str | None = None,
     gpu_id: str | None = None,
+    container_name: str | None = None,
     extra_env_vars: Iterable[str] = API_KEY_ENV_VARS,
 ) -> list[str]:
     """Construct a strict `docker run` command for Phase B with ZERO mount of `sealed/`, `locked/`, or `sandbox_a/`."""
     cmd: list[str] = ["docker", "run", "--rm", "--init", "--entrypoint", "python3"]
+    if container_name:
+        cmd.extend(["--name", container_name])
     if gpu_id is not None:
         cmd.extend(["--gpus", f"device={gpu_id}"])
     else:
@@ -107,9 +110,11 @@ def run_phase_b_in_docker(
     custom_cmd: str | None = None,
     gpu_id: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute Phase B inside an isolated Docker container with hard mount boundaries."""
+    """Execute Phase B inside an isolated Docker container with hard mount boundaries and guaranteed teardown."""
     trace_staging = run_dir / "phase_b_trace_box"
     trace_staging.mkdir(parents=True, exist_ok=True)
+    safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in run_dir.name)[:32]
+    cname = f"gamegym_pb_{safe_id}_{os.getpid()}"
     cmd = build_phase_b_docker_cmd(
         image=image,
         sandbox_b=sandbox_b,
@@ -123,11 +128,23 @@ def run_phase_b_in_docker(
         max_minutes=max_minutes,
         custom_cmd=custom_cmd,
         gpu_id=gpu_id,
+        container_name=cname,
     )
-    proc = subprocess.run(cmd, text=True, timeout=(max_minutes + 5) * 60)
-    staged_trace = trace_staging / "phase_b_trace.jsonl"
-    if staged_trace.is_file():
-        dst_trace = run_dir / "phase_b_trace.jsonl"
-        with open(dst_trace, "a", encoding="utf-8") as dst, open(staged_trace, encoding="utf-8", errors="replace") as src:
-            dst.write(src.read())
+    proc: subprocess.CompletedProcess[str] | None = None
+    try:
+        proc = subprocess.run(cmd, text=True, timeout=(max_minutes + 5) * 60)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, text=True)
+        proc = subprocess.CompletedProcess(cmd, returncode=124, stdout="", stderr="Docker Phase B timed out")
+    finally:
+        # Ensure container is always torn down even on Ctrl-C / exception / timeout
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, text=True)
+        staged_trace = trace_staging / "phase_b_trace.jsonl"
+        if staged_trace.is_file():
+            dst_trace = run_dir / "phase_b_trace.jsonl"
+            with open(dst_trace, "a", encoding="utf-8") as dst, open(
+                staged_trace, encoding="utf-8", errors="replace"
+            ) as src:
+                dst.write(src.read())
+    assert proc is not None
     return proc

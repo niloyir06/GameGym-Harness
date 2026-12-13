@@ -103,8 +103,17 @@ def _truncate(text: str, limit: int = 16000) -> str:
     return text[:half] + f"\n... [truncated {len(text) - limit} chars] ...\n" + text[-half:]
 
 
+def _kill_pgid(pgid: int) -> None:
+    if os.name == "nt" or pgid <= 0:
+        return
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
 def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
-    """Terminate a subprocess and its entire process group so background jobs don't survive."""
+    """Terminate a subprocess and its entire process group so timed-out jobs don't survive."""
     try:
         if os.name != "nt":
             os.killpg(proc.pid, signal.SIGKILL)
@@ -165,6 +174,7 @@ class LiteLLMRunner(AgentRunner):
         tokens_out = 0
         cost_usd = 0.0
         final_msg = ""
+        active_pgids: set[int] = set()
 
         def log_event(ev: dict[str, Any]) -> None:
             ev.setdefault("ts", utc_now_iso())
@@ -173,91 +183,99 @@ class LiteLLMRunner(AgentRunner):
 
         log_event({"event": "start", "runner": "litellm", "model": cfg.model, "sandbox": str(sandbox_dir)})
 
-        for turn in range(1, cfg.max_turns + 1):
-            if time.time() >= deadline:
-                log_event({"event": "timeout", "turn": turn})
-                return RunnerResult(
-                    ok=False,
-                    turns=turn - 1,
-                    wall_sec=time.time() - t0,
-                    final_message=final_msg,
-                    error="Wall-clock budget exhausted",
-                    tokens_in=tokens_in,
-                    tokens_out=tokens_out,
-                    cost_usd=cost_usd,
-                )
+        try:
+            for turn in range(1, cfg.max_turns + 1):
+                if time.time() >= deadline:
+                    log_event({"event": "timeout", "turn": turn})
+                    return RunnerResult(
+                        ok=False,
+                        turns=turn - 1,
+                        wall_sec=time.time() - t0,
+                        final_message=final_msg,
+                        error="Wall-clock budget exhausted",
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        cost_usd=cost_usd,
+                    )
 
-            _compact_messages(messages)
-            resp = litellm.completion(model=cfg.model, messages=messages, tools=TOOLS_SPEC)
-            usage = getattr(resp, "usage", None)
-            if usage:
-                tokens_in += int(getattr(usage, "prompt_tokens", 0) or 0)
-                tokens_out += int(getattr(usage, "completion_tokens", 0) or 0)
-            try:
-                cost_usd += float(litellm.completion_cost(completion_response=resp) or 0.0)
-            except Exception:
-                pass
-
-            msg = resp.choices[0].message
-            content = msg.content or ""
-            tool_calls = getattr(msg, "tool_calls", None) or []
-
-            assistant_entry: dict[str, Any] = {"role": "assistant", "content": content}
-            if tool_calls:
-                assistant_entry["tool_calls"] = [
-                    {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {"name": tc.function.name, "arguments": tc.function.arguments},
-                    }
-                    for tc in tool_calls
-                ]
-            messages.append(assistant_entry)
-
-            if not tool_calls:
-                final_msg = content
-                log_event({"event": "finish", "turn": turn, "content": content})
-                return RunnerResult(
-                    ok=True,
-                    turns=turn,
-                    wall_sec=time.time() - t0,
-                    final_message=final_msg,
-                    tokens_in=tokens_in,
-                    tokens_out=tokens_out,
-                    cost_usd=cost_usd,
-                )
-
-            for tc in tool_calls:
-                name = tc.function.name
+                _compact_messages(messages)
+                resp = litellm.completion(model=cfg.model, messages=messages, tools=TOOLS_SPEC)
+                usage = getattr(resp, "usage", None)
+                if usage:
+                    tokens_in += int(getattr(usage, "prompt_tokens", 0) or 0)
+                    tokens_out += int(getattr(usage, "completion_tokens", 0) or 0)
                 try:
-                    args = json.loads(tc.function.arguments or "{}")
+                    cost_usd += float(litellm.completion_cost(completion_response=resp) or 0.0)
                 except Exception:
-                    args = {}
-                out_str, rc = self._exec_tool(name, args, sandbox_dir, scratch, cfg.readonly_paths, env, deadline)
-                log_event(
-                    {
-                        "event": "tool_call",
-                        "turn": turn,
-                        "tool": name,
-                        "args": args,
-                        "returncode": rc,
-                        "reasoning": content[:800],
-                        "output": _truncate(out_str, 8000),
-                    }
-                )
-                messages.append({"role": "tool", "tool_call_id": tc.id, "content": _truncate(out_str, 16000)})
+                    pass
 
-        log_event({"event": "max_turns_reached", "turns": cfg.max_turns})
-        return RunnerResult(
-            ok=False,
-            turns=cfg.max_turns,
-            wall_sec=time.time() - t0,
-            final_message=final_msg,
-            error=f"Reached max_turns={cfg.max_turns}",
-            tokens_in=tokens_in,
-            tokens_out=tokens_out,
-            cost_usd=cost_usd,
-        )
+                msg = resp.choices[0].message
+                content = msg.content or ""
+                tool_calls = getattr(msg, "tool_calls", None) or []
+
+                assistant_entry: dict[str, Any] = {"role": "assistant", "content": content}
+                if tool_calls:
+                    assistant_entry["tool_calls"] = [
+                        {
+                            "id": tc.id,
+                            "type": "function",
+                            "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                        }
+                        for tc in tool_calls
+                    ]
+                messages.append(assistant_entry)
+
+                if not tool_calls:
+                    final_msg = content
+                    log_event({"event": "finish", "turn": turn, "content": content})
+                    return RunnerResult(
+                        ok=True,
+                        turns=turn,
+                        wall_sec=time.time() - t0,
+                        final_message=final_msg,
+                        tokens_in=tokens_in,
+                        tokens_out=tokens_out,
+                        cost_usd=cost_usd,
+                    )
+
+                for tc in tool_calls:
+                    name = tc.function.name
+                    try:
+                        args = json.loads(tc.function.arguments or "{}")
+                    except Exception:
+                        args = {}
+                    out_str, rc = self._exec_tool(
+                        name, args, sandbox_dir, scratch, cfg.readonly_paths, env, deadline, active_pgids
+                    )
+                    log_event(
+                        {
+                            "event": "tool_call",
+                            "turn": turn,
+                            "tool": name,
+                            "args": args,
+                            "returncode": rc,
+                            "reasoning": content[:800],
+                            "output": _truncate(out_str, 8000),
+                        }
+                    )
+                    messages.append({"role": "tool", "tool_call_id": tc.id, "content": _truncate(out_str, 16000)})
+
+            log_event({"event": "max_turns_reached", "turns": cfg.max_turns})
+            return RunnerResult(
+                ok=False,
+                turns=cfg.max_turns,
+                wall_sec=time.time() - t0,
+                final_message=final_msg,
+                error=f"Reached max_turns={cfg.max_turns}",
+                tokens_in=tokens_in,
+                tokens_out=tokens_out,
+                cost_usd=cost_usd,
+            )
+        finally:
+            # Clean up any backgrounded jobs spawned during this agent session on exit
+            for pgid in list(active_pgids):
+                _kill_pgid(pgid)
+            active_pgids.clear()
 
     @staticmethod
     def _exec_tool(
@@ -268,6 +286,7 @@ class LiteLLMRunner(AgentRunner):
         readonly_paths: tuple[str, ...],
         env: dict[str, str],
         deadline: float,
+        active_pgids: set[int] | None = None,
     ) -> tuple[str, int]:
         try:
             if name == "bash":
@@ -285,14 +304,16 @@ class LiteLLMRunner(AgentRunner):
                     errors="replace",
                     start_new_session=(os.name != "nt"),
                 )
+                if active_pgids is not None and os.name != "nt":
+                    active_pgids.add(proc.pid)
                 try:
                     out, err = proc.communicate(timeout=timeout)
                     combined = (out or "") + (("\n[stderr]\n" + err) if err else "")
-                    # Ensure no detached background GPU jobs outlive the bash call
-                    _kill_process_tree(proc)
                     return combined, proc.returncode
                 except subprocess.TimeoutExpired:
                     _kill_process_tree(proc)
+                    if active_pgids is not None:
+                        active_pgids.discard(proc.pid)
                     try:
                         out, err = proc.communicate(timeout=5)
                     except Exception:

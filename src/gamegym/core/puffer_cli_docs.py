@@ -30,7 +30,7 @@ This workspace provides the compiled `./puffer_llm` CUDA trainer/evaluator and a
 ```
 
 ### Supported GRPO Flags
-- `--curriculum=<file.txt|none>`: sampling weights over JSONL level metadata (`stage <selector>=<weight> ...`, optional `learn`, `steps=<N>`, `solve=<P>`). Supported selectors: `all`, `none`, `singles`, `pairs`, `triples`, `fours`, `<tag>/<easy|hard>`, `has_<tag>/<easy|hard>`, `drill<N>/<easy|hard>`, or any string listed in a level's `buckets` array.
+- `--curriculum=<file.txt|none>`: sampling weights over JSONL level metadata (`stage <selector>=<weight> ...`, optional `learn`/`auto`, `min=<W>`, `max=<W>`, `steps=<N>` [counts **environment game moves**, supports `k`/`M` suffixes — distinct from CLI `--steps` which counts **GRPO optimizer steps**], `solve=<P>`). Supported selectors: `all`, `none`, `singles`, `pairs`, `triples`, `fours`, `<tag>/<easy|hard>`, `has:<tag>/<easy|hard>`, `has_<tag>/<easy|hard>`, `drill<N>/<easy|hard>`, or any string listed in a level's `buckets` array.
 - `--resume=<ckpt.pufckpt>`: resume LoRA weights + optimizer state from a saved `.pufckpt`.
 - `--out=<merged.pufllm>`: save merged BF16 base weights (combining `--model` + LoRA) at end of run. Passing `--resume=<ckpt>` with `--steps=<ckpt_step> --out=<merged.pufllm>` merges without running additional training steps.
 - `--single-step=<0|1|2>`: `1` evaluates a single move after a random optimal prefix; `2` also gives partial credit `0.5` to safe probe/examine actions that preserve shortest distance.

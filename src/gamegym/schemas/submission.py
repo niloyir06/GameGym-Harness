@@ -98,6 +98,7 @@ class GradeReport(BaseModel):
     allow_generator_edit: bool
     runner_phase_a: str
     runner_phase_b: str
+    isolation_mode: Literal["docker", "host_unisolated"] = "host_unisolated"
     base35_stochastic: EvalMetrics | None = None
     final_stochastic: EvalMetrics
     final_greedy: EvalMetrics
@@ -213,6 +214,7 @@ class RunState(BaseModel):
     phase_a_status: Literal["pending", "running", "done", "failed"] = "pending"
     phase_b_status: Literal["pending", "running", "done", "failed"] = "pending"
     phase_c_status: Literal["pending", "running", "done", "failed"] = "pending"
+    phase_b_isolation: Literal["docker", "host_unisolated"] = "host_unisolated"
     phase_a_attempts: int = 0
     updated_at: str = Field(default_factory=utc_now_iso)
     error: str | None = None

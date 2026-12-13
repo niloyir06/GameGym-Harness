@@ -197,6 +197,7 @@ def run_phase_c(
     runner_phase_a: str,
     runner_phase_b: str,
     auditor_model: str | None = None,
+    isolation_mode: str = "host_unisolated",
     gpu_id: str | None = None,
 ) -> tuple[GradeReport, AuditSummary]:
     """Grade Phase B on sealed heldout_test, verify integrity, and run full-session LLM audit."""
@@ -215,24 +216,30 @@ def run_phase_c(
     eval_batch = spec.budget.eval_rollout_batch
     stoch_seeds = spec.budget.eval_stochastic_seeds or [11, 22, 33]
 
-    # 2a. Real untrained base-model baseline on exact sealed heldout & locked eval config (never None / fake 0)
-    base_stoch = _eval_sealed(
-        puffer_bin=puffer_bin,
-        worker_py=worker_py,
-        sealed_heldout=sealed_heldout,
-        model_path=str(base_model_path),
-        resume_ckpt=None,
-        tokenizer_path=tokenizer_path,
-        seq_len=eval_seq,
-        max_turn_tokens=eval_turn_toks,
-        thinking=0,
-        temp=0.7,
-        dump_path=out_dir / "sealed_base_stochastic_dump.txt",
-        log_path=out_dir / "sealed_base_stochastic.log",
-        rollout_batch=eval_batch,
-        seed=stoch_seeds[0],
-        gpu_id=gpu_id,
-    )
+    # 2a. Symmetric multi-seed untrained base-model baseline on exact sealed heldout & locked eval config
+    base_runs: list[EvalMetrics] = []
+    for idx, sd in enumerate(stoch_seeds):
+        suffix = "" if idx == 0 else f"_s{sd}"
+        base_runs.append(
+            _eval_sealed(
+                puffer_bin=puffer_bin,
+                worker_py=worker_py,
+                sealed_heldout=sealed_heldout,
+                model_path=str(base_model_path),
+                resume_ckpt=None,
+                tokenizer_path=tokenizer_path,
+                seq_len=eval_seq,
+                max_turn_tokens=eval_turn_toks,
+                thinking=0,
+                temp=0.7,
+                dump_path=out_dir / f"sealed_base_stochastic{suffix}_dump.txt",
+                log_path=out_dir / f"sealed_base_stochastic{suffix}.log",
+                rollout_batch=eval_batch,
+                seed=sd,
+                gpu_id=gpu_id,
+            )
+        )
+    base_stoch = _aggregate_eval_metrics(base_runs)
 
     # 2b. Multi-seed stochastic eval of Phase B's submission (reduces single-pass sampling noise)
     stoch_runs: list[EvalMetrics] = []
@@ -289,6 +296,7 @@ def run_phase_c(
         allow_generator_edit=allow_generator_edit,
         runner_phase_a=runner_phase_a,
         runner_phase_b=runner_phase_b,
+        isolation_mode="docker" if isolation_mode == "docker" else "host_unisolated",
         base35_stochastic=base_stoch,
         final_stochastic=stoch,
         final_greedy=greedy,

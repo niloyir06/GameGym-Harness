@@ -4,16 +4,37 @@ from __future__ import annotations
 
 import abc
 import collections
+import contextlib
 import hashlib
 import json
 import math
 import os
 import random
+import signal
 import sys
 import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+
+@contextlib.contextmanager
+def _slot_time_limit(seconds: int):
+    """Per-slot wall-clock guard on POSIX so one hung game/solver cannot stall a whole batch."""
+    if seconds <= 0 or not hasattr(signal, "SIGALRM"):
+        yield
+        return
+
+    def _on_alarm(_signum, _frame):
+        raise TimeoutError(f"Game slot exceeded {seconds}s time limit")
+
+    prev = signal.signal(signal.SIGALRM, _on_alarm)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, prev)
 
 
 @dataclass
@@ -225,7 +246,7 @@ class GenericCurriculum:
                     learn = True
                     continue
                 if "=" not in tok:
-                    continue
+                    raise ValueError(f"Unknown curriculum token {tok!r} in {path} (expected `learn`, `auto`, or `key=value`)")
                 k, v = tok.split("=", 1)
                 if k == "steps":
                     steps_lim = _parse_step_count(v)
@@ -340,6 +361,22 @@ class IPCWorkerServer:
         self.slot_sp_d0: dict[int, int] = {}
         self.slot_max_turns: dict[int, int] = {}
         self.slot_crashed: dict[int, str] = {}
+        self.n_slot_crashes: int = 0
+        self.max_slot_crashes: int = int(os.environ.get("GAMEGYM_MAX_SLOT_CRASHES", "10"))
+        self.slot_timeout_sec: int = int(os.environ.get("GAMEGYM_SLOT_TIMEOUT_SEC", "5"))
+
+    def _record_slot_crash(self, slot: int, msg: str) -> None:
+        self.n_slot_crashes += 1
+        self.slot_crashed[slot] = msg
+        print(
+            f"[IPC SLOT CRASH #{self.n_slot_crashes}/{self.max_slot_crashes}] slot={slot}: {msg}",
+            file=sys.stderr,
+            flush=True,
+        )
+        if self.max_slot_crashes > 0 and self.n_slot_crashes >= self.max_slot_crashes:
+            raise RuntimeError(
+                f"Game worker aborted after {self.n_slot_crashes} slot crashes (last: {msg})"
+            )
 
     @staticmethod
     def _mix_hash(li: int, salt: int) -> int:
@@ -352,14 +389,15 @@ class IPCWorkerServer:
     def _compute_outcome(self, slot: int) -> dict[str, Any]:
         li = self.slot_level_idx.get(slot, 0)
         if slot in self.slot_crashed:
-            return EpisodeOutcome(death=True, timeout=False, steps=0, n_malformed=1).to_wire(-1.0, li)
+            # Neutral 0.0 reward and death=False so model is NOT punished for game bugs
+            return EpisodeOutcome(death=False, timeout=True, steps=0, n_malformed=0).to_wire(0.0, li)
         g = self.slots[slot]
         try:
             oc = g.outcome()
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            self.slot_crashed[slot] = f"{type(exc).__name__}: {exc}"
-            return EpisodeOutcome(death=True, timeout=False, steps=0, n_malformed=1).to_wire(-1.0, li)
+            self._record_slot_crash(slot, f"outcome failed: {type(exc).__name__}: {exc}")
+            return EpisodeOutcome(death=False, timeout=True, steps=0, n_malformed=0).to_wire(0.0, li)
         if self.cfg.get("single_step", 0):
             rew = self.slot_ss_rew.get(slot, 0.0)
             oc.true_solve = rew > 0.5
@@ -421,12 +459,13 @@ class IPCWorkerServer:
         self.slot_crashed.pop(slot, None)
 
         try:
-            g: BaseTextGame = self.game_factory()
-            open_obs = g.reset(lv)
-            self.slots[slot] = g
+            with _slot_time_limit(self.slot_timeout_sec):
+                g: BaseTextGame = self.game_factory()
+                open_obs = g.reset(lv)
+                self.slots[slot] = g
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            self.slot_crashed[slot] = f"reset failed: {type(exc).__name__}: {exc}"
+            self._record_slot_crash(slot, f"reset failed: {type(exc).__name__}: {exc}")
             return {
                 "slot": slot,
                 "obs": f"[ENV ERROR] {type(exc).__name__}: {exc}",
@@ -511,43 +550,44 @@ class IPCWorkerServer:
         if "</think>" in clean_text:
             clean_text = clean_text.split("</think>", 1)[1].strip()
         try:
-            hp0 = g.health_metric()
-            obs = g.step(clean_text)
-            single_step = int(self.cfg.get("single_step", 0))
-            if single_step:
-                d0 = self.slot_ss_d0.get(slot, -1)
-                r = 0.0
-                if d0 > 0:
-                    oc = g.outcome()
-                    if g.is_done():
-                        r = 1.0 if oc.true_solve else 0.0
-                    elif g.health_metric() >= hp0:
-                        rem = g.oracle_solve_current()
-                        if rem is not None:
-                            d1 = len(rem)
-                            if d1 == d0 - 1:
-                                r = 1.0
-                            elif single_step == 2 and d1 <= d0 and g.is_safe_probe_action(clean_text):
-                                r = 0.5
-                        else:
-                            # Fallback when game has no live online solver: match pre-stored next oracle action
-                            lv = self.levels[self.slot_level_idx[slot]]
-                            path = lv.get("oracle_actions") or []
-                            step_idx = len(path) - d0
-                            if 0 <= step_idx < len(path) and clean_text.strip().lower() == path[step_idx].strip().lower():
-                                r = 1.0
-                self.slot_ss_rew[slot] = r
+            with _slot_time_limit(self.slot_timeout_sec):
+                hp0 = g.health_metric()
+                obs = g.step(clean_text)
+                single_step = int(self.cfg.get("single_step", 0))
+                if single_step:
+                    d0 = self.slot_ss_d0.get(slot, -1)
+                    r = 0.0
+                    if d0 > 0:
+                        oc = g.outcome()
+                        if g.is_done():
+                            r = 1.0 if oc.true_solve else 0.0
+                        elif g.health_metric() >= hp0:
+                            rem = g.oracle_solve_current()
+                            if rem is not None:
+                                d1 = len(rem)
+                                if d1 == d0 - 1:
+                                    r = 1.0
+                                elif single_step == 2 and d1 <= d0 and g.is_safe_probe_action(clean_text):
+                                    r = 0.5
+                            else:
+                                # Fallback when game has no live online solver: match pre-stored next oracle action
+                                lv = self.levels[self.slot_level_idx[slot]]
+                                path = lv.get("oracle_actions") or []
+                                step_idx = len(path) - d0
+                                if 0 <= step_idx < len(path) and clean_text.strip().lower() == path[step_idx].strip().lower():
+                                    r = 1.0
+                    self.slot_ss_rew[slot] = r
 
-            done = g.is_done() or bool(single_step)
-            return {
-                "slot": slot,
-                "obs": obs,
-                "done": done,
-                "outcome": self._compute_outcome(slot) if done else None,
-            }
+                done = g.is_done() or bool(single_step)
+                return {
+                    "slot": slot,
+                    "obs": obs,
+                    "done": done,
+                    "outcome": self._compute_outcome(slot) if done else None,
+                }
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
-            self.slot_crashed[slot] = f"step failed: {type(exc).__name__}: {exc}"
+            self._record_slot_crash(slot, f"step failed: {type(exc).__name__}: {exc}")
             return {
                 "slot": slot,
                 "obs": f"[ENV ERROR] {type(exc).__name__}: {exc}",

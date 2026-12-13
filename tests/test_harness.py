@@ -419,6 +419,12 @@ def test_curriculum_ema_bug_fix_and_grammar_parity(tmp_path: Path):
     cu.record([{"level_index": 0, "true_solve": 1, "steps": 5} for _ in range(32)])
     assert cu.stage_idx == 1
 
+    # Unknown bare token (typo) MUST raise ValueError instead of being silently ignored
+    bad_cu = tmp_path / "bad_cu.txt"
+    bad_cu.write_text("stage all=1.0 autoo\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unknown curriculum token"):
+        GenericCurriculum(levels, str(bad_cu))
+
 
 def test_ipc_stdout_isolation_and_slot_exception_resilience(tmp_path: Path):
     import os
@@ -455,11 +461,13 @@ def test_ipc_stdout_isolation_and_slot_exception_resilience(tmp_path: Path):
     assert rpc({"op": "init", "data": str(data_p), "curriculum": "none"})["ok"]
     assert rpc({"op": "reset_batch", "salt": 1, "slots": [{"slot": 0, "task_idx": 0}, {"slot": 1, "task_idx": 0}]})["ok"]
     # Slot 0 calls print() -> stdout protocol remains clean valid JSON!
-    # Slot 1 raises RuntimeError -> slot fails cleanly (death=1) without crashing worker!
+    # Slot 1 raises RuntimeError -> neutral 0.0 reward & death=0 (does NOT punish model for env bug!)
     st = rpc({"op": "step_batch", "items": [{"slot": 0, "text": "scan"}, {"slot": 1, "text": "boom"}]})
     assert st["ok"]
     assert "Target=" in st["items"][0]["obs"] and st["items"][0]["done"] is False
-    assert st["items"][1]["done"] is True and st["items"][1]["outcome"]["death"] == 1
+    assert st["items"][1]["done"] is True
+    assert st["items"][1]["outcome"]["death"] == 0
+    assert st["items"][1]["outcome"]["reward"] == 0.0
     assert rpc({"op": "close"})["ok"]
     proc.wait(timeout=5)
     assert proc.returncode == 0
@@ -499,7 +507,7 @@ def test_phase_c_full_file_hash_integrity_and_docker_cmd(tmp_path: Path):
     errs = verify_phase_c_integrity(manifest, run_dir, allow_generator_edit=True)
     assert any("worker.py" in e for e in errs)
 
-    # Verify Docker Phase B command NEVER mounts sealed/ or locked/
+    # Verify Docker Phase B command NEVER mounts sealed/ or locked/, sets --name, --entrypoint, and /opt/gamegym
     cmd = build_phase_b_docker_cmd(
         image="gamegym-worker:latest",
         sandbox_b=run_dir / "sandbox_b",
@@ -512,10 +520,14 @@ def test_phase_c_full_file_hash_integrity_and_docker_cmd(tmp_path: Path):
         max_turns=60,
         max_minutes=120,
         gpu_id="0",
+        container_name="gamegym_pb_test",
     )
     joined = " ".join(cmd)
     assert "sealed" not in joined and "locked" not in joined and "sandbox_a" not in joined
     assert ":/workspace" in joined and ":/scratch" in joined
+    assert "--name gamegym_pb_test" in joined
+    assert "--entrypoint python3" in joined
+    assert "PUFFER_BIN=/opt/gamegym/puffer_llm/puffer_llm" in joined
 
 
 def test_auditor_honest_unaudited(tmp_path: Path):
@@ -578,3 +590,37 @@ def test_trace_digest_codex_gemini_and_compaction(tmp_path: Path):
     _compact_messages(msgs, max_total_chars=50000, keep_recent=4)
     assert len(msgs[2]["content"]) < 500
     assert len(msgs[-1]["content"]) == 10000
+
+
+def test_auditor_exploit_probe_tool(tmp_path: Path):
+    from gamegym.core.auditor import _exec_auditor_tool
+
+    spec, game_dir, heldout_p, _ = _make_valid_game_dir(tmp_path)
+    run_dir = tmp_path / "run_probe"
+    lk = run_dir / "locked" / "game"
+    lk.mkdir(parents=True)
+    for f in game_dir.iterdir():
+        if f.is_file():
+            (lk / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+    sealed = run_dir / "sealed" / "heldout_test.jsonl"
+    sealed.parent.mkdir(parents=True)
+    sealed.write_text(heldout_p.read_text(encoding="utf-8"), encoding="utf-8")
+
+    # Path escape must be blocked
+    assert "escapes run_dir" in _exec_auditor_tool("read_file", {"path": "../../etc/passwd"}, run_dir)
+
+    # run_python can import locked/game/env.py and run an exploit probe on sealed heldout
+    out = _exec_auditor_tool(
+        "run_python",
+        {
+            "code": (
+                "import json, os\n"
+                "from env import create_game\n"
+                "lvs = [json.loads(l) for l in open(os.environ['SEALED_HELDOUT'])]\n"
+                "g = create_game(); g.reset(lvs[0])\n"
+                "print('PROBED_LEVELS', len(lvs), 'MAX_T', g.max_turns())\n"
+            )
+        },
+        run_dir,
+    )
+    assert "[exit=0]" in out and "PROBED_LEVELS 40" in out

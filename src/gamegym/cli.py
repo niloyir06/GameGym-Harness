@@ -145,6 +145,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 gpu_id=args.gpu,
                 docker_image=args.docker_image,
             )
+            state.phase_b_isolation = "docker" if args.docker_image else "host_unisolated"
             state.phase_b_status = "done"
             state.error = None
             state.save(state_path)
@@ -182,6 +183,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 runner_phase_a=phase_a_runner,
                 runner_phase_b=phase_b_runner,
                 auditor_model=args.auditor_model,
+                isolation_mode=state.phase_b_isolation,
                 gpu_id=args.gpu,
             )
             state.phase_c_status = "done"

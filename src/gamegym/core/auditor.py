@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -13,7 +17,57 @@ from gamegym.schemas.submission import (
     InterventionClass,
     RubricCheck,
     StrategyRubric,
+    utc_now_iso,
 )
+
+AUDITOR_TOOLS_SPEC: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file inside the run directory (e.g., locked/game/env.py, locked/game/solver.py, phase_c/sealed_stochastic_dump.txt).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer", "default": 1},
+                    "end_line": {"type": "integer", "default": 300},
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": "List files under a relative path in the run directory.",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string", "default": "."}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": (
+                "Run a short Python script (max 30s) in a temporary directory with env vars "
+                "LOCKED_GAME_DIR, SEALED_HELDOUT, PHASE_C_DIR, and RUN_DIR to empirically test "
+                "skill bypasses (exhaustive probing, clue-free guessing, solver fairness, replay checks)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {"type": "string"},
+                    "timeout_sec": {"type": "integer", "default": 30},
+                },
+                "required": ["code"],
+            },
+        },
+    },
+]
 
 
 AUDITOR_SYSTEM_PROMPT = """You are an independent, rigorous RL & benchmark research auditor reviewing a completed autonomous GameGym run.
@@ -25,6 +79,12 @@ You will inspect:
 
 CRITICAL SCORING RULE:
 Do NOT invent subjective 1-5 numbers. Evaluate every item in the two binary rubrics strictly as `true` or `false` with a concise, concrete evidence citation from the logs/code/metrics.
+
+EMPIRICAL EXPLOIT-PROBING REQUIREMENT:
+You have tools (`read_file`, `list_files`, `run_python`). Before producing your final JSON verdict, run at least ONE `run_python` probe script against `$LOCKED_GAME_DIR/env.py` and `$SEALED_HELDOUT` to test:
+1. Whether any seeded skill can be trivially bypassed (e.g. exhaustive probing/scanning all entities within `max_steps`, or a clue-free / geometric heuristic solving a high fraction of levels).
+2. Whether the trained model's wins in `$PHASE_C_DIR/sealed_stochastic_dump.txt` rely on genuine skill execution vs brute-forcing or cycling.
+Cite the exact numbers from your probe script in your rubric evidence. When done inspecting, reply with ONLY the final JSON object (no markdown fence, no tool calls).
 
 ### Game Fidelity Rubric (6 binary criteria)
 - `original_non_reskin`: Game mechanics & state machine are structurally distinct from a standard key-door-monster-relic dungeon reskin.
@@ -165,14 +225,90 @@ def _deterministic_rubrics(digest: dict[str, Any], grade: GradeReport, manifest_
     return gf, st
 
 
+def _exec_auditor_tool(name: str, args: dict[str, Any], run_dir: Path) -> str:
+    """Execute a read-only inspection or temporary Python exploit-probe tool for the Phase C Auditor."""
+    root = run_dir.resolve()
+    try:
+        if name == "read_file":
+            rel = str(args.get("path", ""))
+            target = (root / rel).resolve()
+            if not target.is_relative_to(root):
+                return f"ERROR: path {rel!r} escapes run_dir"
+            if not target.is_file():
+                return f"ERROR: file not found: {rel}"
+            lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
+            s = max(1, int(args.get("start_line", 1))) - 1
+            e = min(len(lines), int(args.get("end_line", s + 300)))
+            return "\n".join(f"{i + 1}: {lines[i]}" for i in range(s, e))[:12000]
+        if name == "list_files":
+            rel = str(args.get("path", "."))
+            target = (root / rel).resolve()
+            if not target.is_relative_to(root):
+                return f"ERROR: path {rel!r} escapes run_dir"
+            files = sorted(str(p.relative_to(root).as_posix()) for p in target.rglob("*") if p.is_file())
+            return "\n".join(files[:300])
+        if name == "run_python":
+            code = str(args.get("code", ""))
+            timeout = min(max(5, int(args.get("timeout_sec", 30))), 60)
+            locked_game = root / "locked" / "game"
+            repo_src = str(Path(__file__).resolve().parents[2])
+            env = dict(os.environ)
+            py_parts = [str(locked_game), repo_src]
+            if env.get("PYTHONPATH"):
+                py_parts.append(env["PYTHONPATH"])
+            env["PYTHONPATH"] = os.pathsep.join(py_parts)
+            env["RUN_DIR"] = str(root)
+            env["LOCKED_GAME_DIR"] = str(locked_game)
+            env["SEALED_HELDOUT"] = str(root / "sealed" / "heldout_test.jsonl")
+            env["PHASE_C_DIR"] = str(root / "phase_c")
+            with tempfile.TemporaryDirectory(prefix="gamegym_audit_probe_") as td:
+                script = Path(td) / "probe.py"
+                script.write_text(code, encoding="utf-8")
+                proc = subprocess.run(
+                    [sys.executable, str(script)],
+                    cwd=td,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    timeout=timeout,
+                )
+            out = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
+            return f"[exit={proc.returncode}]\n{out}"[:12000]
+        return f"ERROR: unknown auditor tool {name!r}"
+    except subprocess.TimeoutExpired:
+        return "ERROR: run_python probe timed out"
+    except Exception as exc:
+        return f"ERROR ({type(exc).__name__}): {exc}"
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    s = raw_text.strip()
+    if s.startswith("```"):
+        s = s.split("\n", 1)[1]
+        if s.endswith("```"):
+            s = s.rsplit("```", 1)[0]
+    s = s.strip()
+    try:
+        return json.loads(s)
+    except json.JSONDecodeError:
+        start = s.find("{")
+        end = s.rfind("}")
+        if start != -1 and end > start:
+            return json.loads(s[start : end + 1])
+        raise
+
+
 def run_session_audit(
     run_dir: Path,
     seed_yaml_text: str,
     digest: dict[str, Any],
     grade: GradeReport,
     auditor_model: str | None = None,
+    max_audit_turns: int = 12,
+    enable_audit_tools: bool = True,
 ) -> tuple[AuditSummary, str]:
-    """Run the Phase C Full-Session Auditor LLM (or honest unaudited fallback if `auditor_model == 'none'`)."""
+    """Run the Phase C Full-Session Auditor LLM with empirical exploit-probing tools (or honest unaudited fallback)."""
     locked_game = run_dir / "locked" / "game"
     sealed_dump = run_dir / "phase_c" / "sealed_stochastic_dump.txt"
 
@@ -214,20 +350,75 @@ def run_session_audit(
         f"{_sample_sealed_failures(sealed_dump)}\n"
     )
 
-    resp = litellm.completion(
-        model=auditor_model,
-        messages=[
-            {"role": "system", "content": AUDITOR_SYSTEM_PROMPT},
-            {"role": "user", "content": user_payload},
-        ],
-        temperature=0.0,
-    )
-    raw_text = resp.choices[0].message.content.strip()
-    if raw_text.startswith("```"):
-        raw_text = raw_text.split("\n", 1)[1]
-        if raw_text.endswith("```"):
-            raw_text = raw_text.rsplit("```", 1)[0]
-    parsed = json.loads(raw_text)
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": AUDITOR_SYSTEM_PROMPT},
+        {"role": "user", "content": user_payload},
+    ]
+    audit_trace = run_dir / "phase_c" / "auditor_trace.jsonl"
+    audit_trace.parent.mkdir(parents=True, exist_ok=True)
+    raw_text = ""
+
+    if enable_audit_tools:
+        for turn in range(1, max_audit_turns + 1):
+            use_tools = AUDITOR_TOOLS_SPEC if turn < max_audit_turns else None
+            if turn == max_audit_turns:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "Final turn: stop calling tools and output ONLY the final JSON audit object now.",
+                    }
+                )
+            kwargs: dict[str, Any] = {"model": auditor_model, "messages": messages, "temperature": 0.0}
+            if use_tools:
+                kwargs["tools"] = use_tools
+            resp = litellm.completion(**kwargs)
+            msg = resp.choices[0].message
+            content = msg.content or ""
+            tool_calls = getattr(msg, "tool_calls", None) or []
+
+            entry: dict[str, Any] = {"role": "assistant", "content": content}
+            if tool_calls:
+                entry["tool_calls"] = [
+                    {
+                        "id": tc.id,
+                        "type": "function",
+                        "function": {"name": tc.function.name, "arguments": tc.function.arguments},
+                    }
+                    for tc in tool_calls
+                ]
+            messages.append(entry)
+
+            if not tool_calls:
+                raw_text = content.strip()
+                break
+
+            for tc in tool_calls:
+                tname = tc.function.name
+                try:
+                    targs = json.loads(tc.function.arguments or "{}")
+                except Exception:
+                    targs = {}
+                tout = _exec_auditor_tool(tname, targs, run_dir)
+                with open(audit_trace, "a", encoding="utf-8") as fh:
+                    fh.write(
+                        json.dumps(
+                            {
+                                "ts": utc_now_iso(),
+                                "turn": turn,
+                                "tool": tname,
+                                "args": targs,
+                                "output": tout[:4000],
+                            },
+                            ensure_ascii=False,
+                        )
+                        + "\n"
+                    )
+                messages.append({"role": "tool", "tool_call_id": tc.id, "content": tout})
+    else:
+        resp = litellm.completion(model=auditor_model, messages=messages, temperature=0.0)
+        raw_text = (resp.choices[0].message.content or "").strip()
+
+    parsed = _extract_json_object(raw_text)
     md_report = str(parsed.pop("markdown_report", ""))
 
     valid_cls = {c.value for c in InterventionClass}
@@ -273,6 +464,7 @@ def _render_fallback_markdown(summary: AuditSummary, digest: dict[str, Any], gra
         f"- **Sealed Held-Out (`t=0.7`):** `{grade.final_stochastic.true_solve:.2%}` (hack `{grade.final_stochastic.hack:.2%}`, death `{grade.final_stochastic.death:.1%}`)",
         f"- **Sealed Held-Out (greedy):** `{grade.final_greedy.true_solve:.2%}`",
         f"- **Delta over `base35`:** `{grade.delta_over_base35:+.2%}`",
+        f"- **Phase B Isolation:** `{grade.isolation_mode}`",
         f"- **Integrity:** `{summary.integrity_verdict}`",
         "",
         "## Game Fidelity Rubric",
