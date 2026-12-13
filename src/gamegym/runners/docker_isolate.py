@@ -36,11 +36,12 @@ def build_phase_b_docker_cmd(
     model: str | None,
     max_turns: int,
     max_minutes: int,
+    custom_cmd: str | None = None,
     gpu_id: str | None = None,
     extra_env_vars: Iterable[str] = API_KEY_ENV_VARS,
 ) -> list[str]:
     """Construct a strict `docker run` command for Phase B with ZERO mount of `sealed/`, `locked/`, or `sandbox_a/`."""
-    cmd: list[str] = ["docker", "run", "--rm", "--init"]
+    cmd: list[str] = ["docker", "run", "--rm", "--init", "--entrypoint", "python3"]
     if gpu_id is not None:
         cmd.extend(["--gpus", f"device={gpu_id}"])
     else:
@@ -57,7 +58,7 @@ def build_phase_b_docker_cmd(
     cmd.extend(
         [
             "-e", "SCRATCH_DIR=/scratch",
-            "-e", "PUFFER_BIN=/app/puffer_llm/puffer_llm",
+            "-e", "PUFFER_BIN=/opt/gamegym/puffer_llm/puffer_llm",
             "-e", f"BASE_MODEL=/models/{base_model_path.name}",
             "-e", f"TOKENIZER=/models/{tokenizer_path.name}",
             "-w", "/workspace",
@@ -70,7 +71,6 @@ def build_phase_b_docker_cmd(
     cmd.extend(
         [
             image,
-            "python3",
             "-m",
             "gamegym.cli",
             "run-isolated-agent",
@@ -88,6 +88,8 @@ def build_phase_b_docker_cmd(
     )
     if model:
         cmd.extend(["--model", model])
+    if custom_cmd:
+        cmd.extend(["--runner-cmd", custom_cmd])
     return cmd
 
 
@@ -102,6 +104,7 @@ def run_phase_b_in_docker(
     model: str | None,
     max_turns: int,
     max_minutes: int,
+    custom_cmd: str | None = None,
     gpu_id: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Execute Phase B inside an isolated Docker container with hard mount boundaries."""
@@ -118,6 +121,7 @@ def run_phase_b_in_docker(
         model=model,
         max_turns=max_turns,
         max_minutes=max_minutes,
+        custom_cmd=custom_cmd,
         gpu_id=gpu_id,
     )
     proc = subprocess.run(cmd, text=True, timeout=(max_minutes + 5) * 60)

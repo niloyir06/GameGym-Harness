@@ -148,6 +148,7 @@ def run_phase_b(
             model=runner_cfg.model,
             max_turns=runner_cfg.max_turns,
             max_minutes=runner_cfg.max_minutes,
+            custom_cmd=runner_cfg.custom_cmd,
             gpu_id=gpu_id,
         )
     else:

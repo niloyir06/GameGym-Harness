@@ -274,6 +274,7 @@ def cmd_run_isolated_agent(args: argparse.Namespace) -> None:
     cfg = RunnerConfig(
         runner=args.runner,
         model=args.model,
+        custom_cmd=args.runner_cmd,
         max_turns=args.max_turns,
         max_minutes=args.max_minutes,
         readonly_paths=("game/env.py", "game/solver.py", "game/worker.py", "game/design.md", "PUFFER_LLM_CLI.md"),
@@ -362,6 +363,7 @@ def main(argv: list[str] | None = None) -> None:
     sp_iso.add_argument("--trace", required=True)
     sp_iso.add_argument("--runner", default="litellm")
     sp_iso.add_argument("--model", default=None)
+    sp_iso.add_argument("--runner-cmd", default=None)
     sp_iso.add_argument("--max-turns", type=int, default=120)
     sp_iso.add_argument("--max-minutes", type=int, default=360)
     sp_iso.set_defaults(func=cmd_run_isolated_agent)
