@@ -1,0 +1,15 @@
+.git
+__pycache__
+*.py[cod]
+.pytest_cache
+.venv
+pilot_runs
+runs
+seeds
+puffer_llm/puffer_llm
+*.pufllm
+*.pufckpt
+*.pufdata
+*.puftok
+.env
+.env.*
