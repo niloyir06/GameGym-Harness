@@ -9,7 +9,11 @@ ENV DEBIAN_FRONTEND=noninteractive \
     UV_BREAK_SYSTEM_PACKAGES=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3 python3-pip python3-venv git curl ca-certificates build-essential \
+    python3 python3-pip python3-venv git curl ca-certificates build-essential gnupg \
+    && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+    && apt-get install -y --no-install-recommends nodejs \
+    && npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli \
+    && npm cache clean --force \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip3 install --no-cache-dir --break-system-packages uv
@@ -27,7 +31,9 @@ RUN uv pip install --system --break-system-packages -e ".[litellm,s3]"
 ENV PUFFER_BIN=/opt/gamegym/puffer_llm/puffer_llm \
     BASE_MODEL=/models/qwen35_4b_bf16.pufllm \
     TOKENIZER=/models/qwen35_4b.puftok \
-    SCRATCH_DIR=/scratch
+    SCRATCH_DIR=/scratch \
+    IS_SANDBOX=1 \
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
 ENTRYPOINT ["gamegym"]
 CMD ["--help"]
