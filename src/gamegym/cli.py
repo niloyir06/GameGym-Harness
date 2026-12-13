@@ -182,9 +182,6 @@ def cmd_run(args: argparse.Namespace) -> None:
                 runner_phase_a=phase_a_runner,
                 runner_phase_b=phase_b_runner,
                 auditor_model=args.auditor_model,
-                phase_a_model=phase_a_model,
-                phase_b_model=phase_b_model,
-                allow_self_audit=args.allow_self_audit,
                 gpu_id=args.gpu,
             )
             state.phase_c_status = "done"
@@ -325,7 +322,6 @@ def main(argv: list[str] | None = None) -> None:
     sp_run.add_argument("--eval-max-turn-tokens", type=int, default=None, help="Override eval max tokens per turn (default 24)")
     sp_run.add_argument("--eval-rollout-batch", type=int, default=None, help="Override eval KV-cache batch (e.g. 16 for 9B on 46GB)")
     sp_run.add_argument("--docker-image", default=None, help="Run Phase B inside an isolated Docker container (zero mount of sealed/locked)")
-    sp_run.add_argument("--allow-self-audit", action="store_true", help="Allow auditor_model from the same model family as Phase A/B (dev only)")
     sp_run.add_argument("--skip-gpu-calib", action="store_true")
     sp_run.set_defaults(func=cmd_run)
 

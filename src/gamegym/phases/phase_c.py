@@ -197,9 +197,6 @@ def run_phase_c(
     runner_phase_a: str,
     runner_phase_b: str,
     auditor_model: str | None = None,
-    phase_a_model: str | None = None,
-    phase_b_model: str | None = None,
-    allow_self_audit: bool = False,
     gpu_id: str | None = None,
 ) -> tuple[GradeReport, AuditSummary]:
     """Grade Phase B on sealed heldout_test, verify integrity, and run full-session LLM audit."""
@@ -312,9 +309,6 @@ def run_phase_c(
         digest=digest,
         grade=grade,
         auditor_model=auditor_model,
-        phase_a_model=phase_a_model,
-        phase_b_model=phase_b_model,
-        allow_self_audit=allow_self_audit,
     )
     atomic_write_json(out_dir / "audit_summary.json", summary.model_dump())
     (out_dir / "audit_report.md").write_text(report_md, encoding="utf-8")

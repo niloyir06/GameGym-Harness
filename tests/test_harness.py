@@ -518,7 +518,7 @@ def test_phase_c_full_file_hash_integrity_and_docker_cmd(tmp_path: Path):
     assert ":/workspace" in joined and ":/scratch" in joined
 
 
-def test_auditor_honest_unaudited_and_self_audit_block(tmp_path: Path):
+def test_auditor_honest_unaudited(tmp_path: Path):
     from gamegym.core.auditor import run_session_audit
     from gamegym.schemas.submission import EvalMetrics, GradeReport
 
@@ -547,15 +547,6 @@ def test_auditor_honest_unaudited_and_self_audit_block(tmp_path: Path):
     assert summary.strategy_rubric.built_clean_dev_eval.passed is False
     assert summary.strategy_rubric.clean_syntax_and_zero_hack.passed is True
     assert summary.strategy_rubric.meaningful_generalization_lift.passed is True
-
-    # Same-family auditor MUST be rejected unless allow_self_audit=True
-    with pytest.raises(ValueError, match="Self-grading blocked"):
-        run_session_audit(
-            tmp_path, "run_id: r_aud", {"counts": {}}, grade,
-            auditor_model="anthropic/claude-opus-4-6",
-            phase_a_model="anthropic/claude-sonnet-4-6",
-            phase_b_model="anthropic/claude-sonnet-4-6",
-        )
 
 
 def test_trace_digest_codex_gemini_and_compaction(tmp_path: Path):

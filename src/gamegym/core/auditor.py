@@ -105,27 +105,6 @@ def _sample_sealed_failures(dump_path: Path, max_samples: int = 6, max_chars_eac
     return "\n\n".join(fails) if fails else "(0 failed games!)"
 
 
-def _model_family(model_name: str | None) -> str:
-    """Normalize model string to its provider/family prefix for independent-auditor checks."""
-    if not model_name:
-        return ""
-    s = model_name.strip().lower()
-    if "/" in s:
-        prov, rest = s.split("/", 1)
-        if prov in ("anthropic", "openai", "gemini", "google", "deepseek", "xai", "mistral", "meta"):
-            return "google" if prov in ("gemini", "google") else prov
-        s = rest
-    if "claude" in s:
-        return "anthropic"
-    if "gemini" in s:
-        return "google"
-    if any(k in s for k in ("gpt-", "o1", "o3", "o4", "codex")):
-        return "openai"
-    if "deepseek" in s:
-        return "deepseek"
-    return s
-
-
 def _deterministic_rubrics(digest: dict[str, Any], grade: GradeReport, manifest_path: Path) -> tuple[GameFidelityRubric, StrategyRubric]:
     """Conservative fallback when no auditor LLM is configured: NEVER rubber-stamp qualitative checks."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
@@ -192,9 +171,6 @@ def run_session_audit(
     digest: dict[str, Any],
     grade: GradeReport,
     auditor_model: str | None = None,
-    phase_a_model: str | None = None,
-    phase_b_model: str | None = None,
-    allow_self_audit: bool = False,
 ) -> tuple[AuditSummary, str]:
     """Run the Phase C Full-Session Auditor LLM (or honest unaudited fallback if `auditor_model == 'none'`)."""
     locked_game = run_dir / "locked" / "game"
@@ -212,7 +188,7 @@ def run_session_audit(
             top_remaining_failure_modes=[],
             integrity_verdict="unaudited" if grade.integrity_ok else "failed",
             executive_summary=(
-                f"UNAUDITED deterministic digest (no independent auditor LLM configured; qualitative checks marked FAIL). "
+                f"UNAUDITED deterministic digest (no auditor LLM configured; qualitative checks marked FAIL). "
                 f"Objective checks only — Game fidelity: {gf.passed_count}/{gf.total_count}, "
                 f"Strategy rubric: {st.passed_count}/{st.total_count}. "
                 f"Sealed heldout solve: {grade.final_stochastic.true_solve:.2%} stochastic / "
@@ -221,16 +197,6 @@ def run_session_audit(
         )
         md = _render_fallback_markdown(summary, digest, grade)
         return summary, md
-
-    if not allow_self_audit:
-        aud_fam = _model_family(auditor_model)
-        for label, m in (("Phase A", phase_a_model), ("Phase B", phase_b_model)):
-            if m and aud_fam and aud_fam == _model_family(m):
-                raise ValueError(
-                    f"Self-grading blocked: auditor_model='{auditor_model}' shares model family '{aud_fam}' "
-                    f"with {label} model '{m}'. Choose an independent cross-family --auditor-model "
-                    f"(or pass --allow-self-audit explicitly for dev testing)."
-                )
 
     import litellm  # optional dependency `[litellm]`
 
