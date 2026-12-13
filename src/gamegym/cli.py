@@ -15,7 +15,7 @@ from gamegym.fleet.harbor_export import export_harbor_task
 from gamegym.fleet.launcher import launch_local_fleet
 from gamegym.fleet.portfolio import generate_portfolio, write_portfolio
 from gamegym.phases.phase_a import run_phase_a
-from gamegym.phases.phase_b import run_phase_b
+from gamegym.phases.phase_b import _remap_container_path, run_phase_b
 from gamegym.phases.phase_c import _eval_sealed, run_phase_c
 from gamegym.runners.base import RunnerConfig, create_runner
 from gamegym.schemas.skills import ComputeBudget, SeedSpec
@@ -171,8 +171,13 @@ def cmd_run(args: argparse.Namespace) -> None:
         try:
             sub_path = local_run_dir / "sandbox_b" / "final_submission.json"
             submission = PhaseBSubmission.model_validate(json.loads(sub_path.read_text(encoding="utf-8")))
-            if submission.model_path == "BASE":
-                submission.model_path = str(base_model)
+            submission.model_path = (
+                _remap_container_path(submission.model_path, local_run_dir / "sandbox_b", scratch_dir, base_model)
+                or str(base_model)
+            )
+            submission.resume_ckpt = _remap_container_path(
+                submission.resume_ckpt, local_run_dir / "sandbox_b", scratch_dir, base_model
+            )
             grade, summary = run_phase_c(
                 spec=spec,
                 manifest=manifest,
