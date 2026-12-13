@@ -334,6 +334,72 @@ def run_session_audit(
         md = _render_fallback_markdown(summary, digest, grade)
         return summary, md
 
+    if auditor_model.lower().startswith("claude-cli"):
+        # Native Claude Code CLI Auditor (works with CLAUDE_CODE_OAUTH_TOKEN or ANTHROPIC_API_KEY)
+        # Has full native Read/Bash/Python access inside cwd=run_dir to run empirical exploit probes!
+        model_arg = auditor_model.split(":", 1)[1].strip() if ":" in auditor_model else "sonnet"
+        cli_prompt = (
+            AUDITOR_SYSTEM_PROMPT
+            + "\n\nIMPORTANT: You are running inside `run_dir` (`locked/game/`, `sealed/heldout_test.jsonl`, `phase_c/`). "
+            "Use your Bash/Python tool to run at least ONE exploit/ablation probe script on `locked/game/env.py` and `sealed/heldout_test.jsonl`, "
+            "then finish by outputting ONLY the raw JSON object matching the schema above (no markdown prose outside the JSON).\n\n"
+            + (
+                f"## 1. Seed Spec\n```yaml\n{seed_yaml_text}\n```\n\n"
+                f"## 2. Session Chronological Digest (Phase A + Phase B)\n"
+                f"```json\n{json.dumps(digest, indent=1)[:20000]}\n```\n\n"
+                f"## 3. Sealed Held-Out Grade Report\n"
+                f"```json\n{grade.model_dump_json(indent=2)}\n```\n\n"
+                f"## 4. Sampled Sealed Held-Out Failure Transcripts\n"
+                f"{_sample_sealed_failures(sealed_dump)}\n"
+            )
+        )
+        audit_trace = run_dir / "phase_c" / "auditor_trace.jsonl"
+        audit_trace.parent.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            "claude",
+            "-p",
+            "--model",
+            model_arg,
+            "--output-format",
+            "stream-json",
+            "--verbose",
+            "--permission-mode",
+            "bypassPermissions",
+            "--no-session-persistence",
+        ]
+        proc = subprocess.run(
+            cmd,
+            input=cli_prompt,
+            cwd=str(run_dir),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=12 * 60,
+        )
+        audit_trace.write_text(proc.stdout or "", encoding="utf-8")
+        if proc.returncode != 0:
+            raise RuntimeError(f"claude-cli auditor failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}")
+        raw_text = ""
+        for line in (proc.stdout or "").splitlines():
+            try:
+                ev = json.loads(line)
+                if ev.get("type") == "result" and isinstance(ev.get("result"), str):
+                    raw_text = ev["result"]
+            except Exception:
+                continue
+        if not raw_text.strip():
+            raise RuntimeError("claude-cli auditor produced empty result")
+        parsed = _extract_json_object(raw_text)
+        md_report = str(parsed.pop("markdown_report", ""))
+        valid_cls = {c.value for c in InterventionClass}
+        for item in parsed.get("interventions", []):
+            if item.get("intervention_class") not in valid_cls:
+                item["intervention_class"] = InterventionClass.OTHER.value
+        summary = AuditSummary(run_id=grade.run_id, auditor_model=auditor_model, **parsed)
+        if not md_report.strip():
+            md_report = _render_fallback_markdown(summary, digest, grade)
+        return summary, md_report
+
     import litellm  # optional dependency `[litellm]`
 
     user_payload = (

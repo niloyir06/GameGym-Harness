@@ -8,6 +8,7 @@ import os
 import sys
 from pathlib import Path
 
+from gamegym.core.auditor import run_session_audit
 from gamegym.core.storage import fetch_uri, is_s3_uri, resolve_scratch_dir, sync_dir_to_uri
 from gamegym.fleet.analyze_fleet import analyze_fleet
 from gamegym.fleet.harbor_export import export_harbor_task
@@ -18,7 +19,7 @@ from gamegym.phases.phase_b import run_phase_b
 from gamegym.phases.phase_c import _eval_sealed, run_phase_c
 from gamegym.runners.base import RunnerConfig, create_runner
 from gamegym.schemas.skills import ComputeBudget, SeedSpec
-from gamegym.schemas.submission import PhaseAManifest, PhaseBSubmission, RunState, atomic_write_json
+from gamegym.schemas.submission import GradeReport, PhaseAManifest, PhaseBSubmission, RunState, atomic_write_json
 
 
 def _str2bool(v: str) -> bool:
@@ -100,6 +101,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 base_model_path=base_model,
                 tokenizer_path=tokenizer,
                 skip_gpu_calib=args.skip_gpu_calib,
+                docker_image=args.docker_image,
             )
             state.phase_a_status = "done"
             state.error = None
@@ -184,6 +186,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 runner_phase_b=phase_b_runner,
                 auditor_model=args.auditor_model,
                 isolation_mode=state.phase_b_isolation,
+                docker_image=args.docker_image,
                 gpu_id=args.gpu,
             )
             state.phase_c_status = "done"
@@ -287,6 +290,25 @@ def cmd_run_isolated_agent(args: argparse.Namespace) -> None:
         sys.exit(1)
 
 
+def cmd_run_isolated_audit(args: argparse.Namespace) -> None:
+    """Internal container entrypoint for Phase C Full-Session Auditor."""
+    run_dir = Path(args.run_dir)
+    out_dir = run_dir / "phase_c"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    seed_yaml_text = (run_dir / "sandbox_a" / "seed_spec.yaml").read_text(encoding="utf-8")
+    digest = json.loads((out_dir / "session_digest.json").read_text(encoding="utf-8"))
+    grade = GradeReport.model_validate(json.loads((out_dir / "grade.json").read_text(encoding="utf-8")))
+    summary, report_md = run_session_audit(
+        run_dir=run_dir,
+        seed_yaml_text=seed_yaml_text,
+        digest=digest,
+        grade=grade,
+        auditor_model=args.auditor_model,
+    )
+    atomic_write_json(out_dir / "audit_summary.json", summary.model_dump())
+    (out_dir / "audit_report.md").write_text(report_md, encoding="utf-8")
+
+
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(prog="gamegym", description="GameGym-Harness CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -369,6 +391,11 @@ def main(argv: list[str] | None = None) -> None:
     sp_iso.add_argument("--max-turns", type=int, default=120)
     sp_iso.add_argument("--max-minutes", type=int, default=360)
     sp_iso.set_defaults(func=cmd_run_isolated_agent)
+
+    sp_aud = sub.add_parser("run-isolated-audit", help="Internal container entrypoint for Phase C Auditor")
+    sp_aud.add_argument("--run-dir", required=True)
+    sp_aud.add_argument("--auditor-model", required=True)
+    sp_aud.set_defaults(func=cmd_run_isolated_audit)
 
     args = p.parse_args(argv)
     args.func(args)

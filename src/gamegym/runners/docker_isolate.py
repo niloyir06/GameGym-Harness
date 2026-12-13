@@ -28,6 +28,12 @@ API_KEY_ENV_VARS: tuple[str, ...] = (
 )
 
 
+def _posix_user_flags() -> list[str]:
+    if hasattr(os, "getuid") and hasattr(os, "getgid"):
+        return ["-u", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
+    return []
+
+
 def build_phase_b_docker_cmd(
     image: str,
     sandbox_b: Path,
@@ -52,6 +58,7 @@ def build_phase_b_docker_cmd(
         "--init",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges",
+        *_posix_user_flags(),
         "--entrypoint",
         "python3",
     ]
@@ -160,3 +167,141 @@ def run_phase_b_in_docker(
                 dst.write(src.read())
     assert proc is not None
     return proc
+
+
+def run_phase_a_in_docker(
+    image: str,
+    sandbox_a: Path,
+    scratch_dir: Path,
+    run_dir: Path,
+    runner: str,
+    model: str | None,
+    max_turns: int,
+    max_minutes: int,
+    custom_cmd: str | None = None,
+    extra_env_vars: Iterable[str] = API_KEY_ENV_VARS,
+) -> subprocess.CompletedProcess[str]:
+    """Execute Phase A agent inside an isolated Docker container (no host CLI installs required)."""
+    trace_staging = run_dir / "phase_a_trace_box"
+    trace_staging.mkdir(parents=True, exist_ok=True)
+    safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in run_dir.name)[:32]
+    cname = f"gamegym_pa_{safe_id}_{os.getpid()}"
+    cmd: list[str] = [
+        "docker",
+        "run",
+        "--rm",
+        "--init",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        *_posix_user_flags(),
+        "--name",
+        cname,
+        "--entrypoint",
+        "python3",
+        "-v",
+        f"{sandbox_a.resolve()}:/workspace",
+        "-v",
+        f"{scratch_dir.resolve()}:/scratch",
+        "-v",
+        f"{trace_staging.resolve()}:/trace_out",
+        "-e",
+        "SCRATCH_DIR=/scratch",
+        "-e",
+        "PUFFER_BIN=/opt/gamegym/puffer_llm/puffer_llm",
+        "-w",
+        "/workspace",
+    ]
+    for k in extra_env_vars:
+        if os.environ.get(k):
+            cmd.extend(["-e", k])
+    cmd.extend(
+        [
+            image,
+            "-m",
+            "gamegym.cli",
+            "run-isolated-agent",
+            "--sandbox",
+            "/workspace",
+            "--trace",
+            "/trace_out/phase_a_trace.jsonl",
+            "--runner",
+            runner,
+            "--max-turns",
+            str(max_turns),
+            "--max-minutes",
+            str(max_minutes),
+        ]
+    )
+    if model:
+        cmd.extend(["--model", model])
+    if custom_cmd:
+        cmd.extend(["--runner-cmd", custom_cmd])
+
+    proc: subprocess.CompletedProcess[str] | None = None
+    try:
+        proc = subprocess.run(cmd, text=True, timeout=(max_minutes + 5) * 60)
+    except subprocess.TimeoutExpired:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, text=True)
+        proc = subprocess.CompletedProcess(cmd, returncode=124, stdout="", stderr="Docker Phase A timed out")
+    finally:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, text=True)
+        staged_trace = trace_staging / "phase_a_trace.jsonl"
+        if staged_trace.is_file():
+            dst_trace = run_dir / "phase_a_trace.jsonl"
+            with open(dst_trace, "a", encoding="utf-8") as dst, open(
+                staged_trace, encoding="utf-8", errors="replace"
+            ) as src:
+                dst.write(src.read())
+    assert proc is not None
+    return proc
+
+
+def run_phase_c_audit_in_docker(
+    image: str,
+    run_dir: Path,
+    auditor_model: str,
+    extra_env_vars: Iterable[str] = API_KEY_ENV_VARS,
+) -> subprocess.CompletedProcess[str]:
+    """Run Phase C Auditor inside `gamegym-worker` (read-only run_dir, writable phase_c/)."""
+    safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in run_dir.name)[:32]
+    cname = f"gamegym_pc_{safe_id}_{os.getpid()}"
+    phase_c_dir = run_dir / "phase_c"
+    phase_c_dir.mkdir(parents=True, exist_ok=True)
+    cmd: list[str] = [
+        "docker",
+        "run",
+        "--rm",
+        "--init",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        *_posix_user_flags(),
+        "--name",
+        cname,
+        "--entrypoint",
+        "python3",
+        "-v",
+        f"{run_dir.resolve()}:/run_dir:ro",
+        "-v",
+        f"{phase_c_dir.resolve()}:/run_dir/phase_c",
+        "-w",
+        "/run_dir",
+    ]
+    for k in extra_env_vars:
+        if os.environ.get(k):
+            cmd.extend(["-e", k])
+    cmd.extend(
+        [
+            image,
+            "-m",
+            "gamegym.cli",
+            "run-isolated-audit",
+            "--run-dir",
+            "/run_dir",
+            "--auditor-model",
+            auditor_model,
+        ]
+    )
+    try:
+        return subprocess.run(cmd, text=True, timeout=15 * 60)
+    finally:
+        subprocess.run(["docker", "rm", "-f", cname], capture_output=True, text=True)

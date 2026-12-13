@@ -138,7 +138,8 @@ class ClaudeCliRunner(AgentRunner):
             "--no-session-persistence",
         ]
         if cfg.model:
-            cmd.extend(["--model", cfg.model])
+            m = cfg.model.split("/", 1)[1] if cfg.model.startswith("anthropic/") else cfg.model
+            cmd.extend(["--model", m])
         return _run_subprocess_agent(cmd, sandbox_dir, task_prompt, trace_path, cfg, stdin_prompt=True)
 
 

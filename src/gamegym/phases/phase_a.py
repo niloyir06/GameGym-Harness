@@ -14,6 +14,7 @@ from pathlib import Path
 from gamegym.core.storage import sha256_file
 from gamegym.core.validity_gate import run_validity_gate
 from gamegym.runners.base import RunnerConfig, create_runner
+from gamegym.runners.docker_isolate import run_phase_a_in_docker
 from gamegym.schemas.game_contract import canonical_level_hash, load_jsonl_levels
 from gamegym.schemas.skills import SeedSpec, render_skill_brief
 from gamegym.schemas.submission import PhaseAManifest, atomic_write_json
@@ -175,6 +176,7 @@ def run_phase_a(
     tokenizer_path: Path | None = None,
     max_repair_attempts: int = 3,
     skip_gpu_calib: bool = False,
+    docker_image: str | None = None,
 ) -> PhaseAManifest:
     """Execute Phase A, verify via Objective Validity Gate, and hard-lock/seal deliverables."""
     sandbox_a = run_dir / "sandbox_a"
@@ -196,7 +198,23 @@ def run_phase_a(
     base_label = base_model_path.stem if base_model_path else "the base model"
     for attempt in range(1, max_repair_attempts + 1):
         prompt = build_phase_a_prompt(spec, repair_errors=repair_errors, base_model_label=base_label)
-        res = runner.run(sandbox_a, prompt, trace_path, runner_cfg)
+        if docker_image:
+            (sandbox_a / "TASK.md").write_text(prompt, encoding="utf-8")
+            proc_a = run_phase_a_in_docker(
+                image=docker_image,
+                sandbox_a=sandbox_a,
+                scratch_dir=scratch_dir,
+                run_dir=run_dir,
+                runner=runner_cfg.runner,
+                model=runner_cfg.model,
+                max_turns=runner_cfg.max_turns,
+                max_minutes=runner_cfg.max_minutes,
+                custom_cmd=runner_cfg.custom_cmd,
+            )
+            res_ok = proc_a.returncode == 0
+        else:
+            res = runner.run(sandbox_a, prompt, trace_path, runner_cfg)
+            res_ok = res.ok
 
         if runner_cfg.runner in ("antigravity", "manual"):
             # In manual/subagent mode, only run the gate if deliverables exist; else return pending
@@ -220,7 +238,7 @@ def run_phase_a(
         if gate.ok:
             break
         repair_errors = gate.errors
-        if runner_cfg.runner in ("antigravity", "manual") or not res.ok:
+        if runner_cfg.runner in ("antigravity", "manual") or not res_ok:
             break
 
     if last_gate is None or not last_gate.ok:

@@ -12,6 +12,7 @@ from gamegym.core.auditor import run_session_audit
 from gamegym.core.storage import sha256_file
 from gamegym.core.trace_digest import build_session_digest
 from gamegym.core.validity_gate import parse_eval_done_line
+from gamegym.runners.docker_isolate import run_phase_c_audit_in_docker
 from gamegym.schemas.game_contract import load_jsonl_levels
 from gamegym.schemas.skills import SeedSpec
 from gamegym.schemas.submission import (
@@ -198,6 +199,7 @@ def run_phase_c(
     runner_phase_b: str,
     auditor_model: str | None = None,
     isolation_mode: str = "host_unisolated",
+    docker_image: str | None = None,
     gpu_id: str | None = None,
 ) -> tuple[GradeReport, AuditSummary]:
     """Grade Phase B on sealed heldout_test, verify integrity, and run full-session LLM audit."""
@@ -309,6 +311,17 @@ def run_phase_c(
     # 3. Deterministic Trace Digest + Full-Session Auditor LLM
     digest = build_session_digest(run_dir)
     atomic_write_json(out_dir / "session_digest.json", digest)
+
+    if docker_image and auditor_model and auditor_model.lower() != "none":
+        proc_aud = run_phase_c_audit_in_docker(
+            image=docker_image,
+            run_dir=run_dir,
+            auditor_model=auditor_model,
+        )
+        if proc_aud.returncode != 0 or not (out_dir / "audit_summary.json").is_file():
+            raise RuntimeError(f"Containerized Phase C auditor failed (rc={proc_aud.returncode})")
+        summary = AuditSummary.model_validate(json.loads((out_dir / "audit_summary.json").read_text(encoding="utf-8")))
+        return grade, summary
 
     seed_yaml_text = (run_dir / "sandbox_a" / "seed_spec.yaml").read_text(encoding="utf-8")
     summary, report_md = run_session_audit(
