@@ -10,6 +10,7 @@ from typing import Iterable
 
 API_KEY_ENV_VARS: tuple[str, ...] = (
     "ANTHROPIC_API_KEY",
+    "CLAUDE_CODE_OAUTH_TOKEN",
     "OPENAI_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -22,6 +23,8 @@ API_KEY_ENV_VARS: tuple[str, ...] = (
     "AWS_SESSION_TOKEN",
     "AWS_DEFAULT_REGION",
     "GAMEGYM_IPC_TIMEOUT_SEC",
+    "GAMEGYM_SLOT_TIMEOUT_SEC",
+    "GAMEGYM_MAX_SLOT_CRASHES",
 )
 
 
@@ -42,7 +45,16 @@ def build_phase_b_docker_cmd(
     extra_env_vars: Iterable[str] = API_KEY_ENV_VARS,
 ) -> list[str]:
     """Construct a strict `docker run` command for Phase B with ZERO mount of `sealed/`, `locked/`, or `sandbox_a/`."""
-    cmd: list[str] = ["docker", "run", "--rm", "--init", "--entrypoint", "python3"]
+    cmd: list[str] = [
+        "docker",
+        "run",
+        "--rm",
+        "--init",
+        "--cap-drop=ALL",
+        "--security-opt=no-new-privileges",
+        "--entrypoint",
+        "python3",
+    ]
     if container_name:
         cmd.extend(["--name", container_name])
     if gpu_id is not None:
