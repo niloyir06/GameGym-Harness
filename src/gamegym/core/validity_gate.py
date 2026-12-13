@@ -95,12 +95,19 @@ def run_validity_gate(
     base_model_path: Path | None = None,
     tokenizer_path: Path | None = None,
     max_base35_solve: float = 0.10,
-    max_oracle_tokens_est: int = 3200,
+    max_oracle_tokens_est: int | None = None,
+    eval_seq_len: int | None = None,
+    eval_max_turn_tokens: int | None = None,
+    eval_rollout_batch: int | None = None,
     fuzz_steps: int = 500,
     skip_gpu_calib: bool = False,
 ) -> GateResult:
     """Run all objective validity gates before locking a Phase A game."""
     res = GateResult(ok=True)
+    eff_seq = eval_seq_len or spec.budget.eval_seq_len
+    eff_turn_toks = eval_max_turn_tokens or spec.budget.eval_max_turn_tokens
+    eff_ro_batch = eval_rollout_batch or spec.budget.eval_rollout_batch
+    eff_max_oracle = max_oracle_tokens_est or int(0.8 * eff_seq)
     expected_tags = [f"S{i}" for i in range(1, len(spec.skills) + 1)]
 
     # 0. Required files
@@ -228,9 +235,9 @@ def run_validity_gate(
         res.errors.append(f"Oracle replay failed on {oracle_fail}/{len(heldout)} heldout levels")
     if dup_heldout > 0:
         res.errors.append(f"heldout_test contains {dup_heldout} duplicate levels (must be zero-repeat)")
-    if max_est_toks > max_oracle_tokens_est:
+    if max_est_toks > eff_max_oracle:
         res.errors.append(
-            f"Max oracle trajectory estimated at {max_est_toks} tokens (> {max_oracle_tokens_est} limit for T=4096)"
+            f"Max oracle trajectory estimated at {max_est_toks} tokens (> {eff_max_oracle} limit for T={eff_seq})"
         )
 
     # 3. Skill Tag Coverage Gate
@@ -288,7 +295,7 @@ def run_validity_gate(
                 f"--data={heldout_path}",
                 f"--model={base_model_path}",
                 f"--tokenizer={tokenizer_path}",
-                "--rollout-batch=64",
+                f"--rollout-batch={eff_ro_batch}",
                 "--fp8=1",
                 "--thinking=0",
                 "--single-step=0",
@@ -296,14 +303,14 @@ def run_validity_gate(
                 "--top-k=20",
                 "--top-p=0.8",
                 "--seed=11",
-                "--seq=4096",
-                "--max-turn-tokens=24",
+                f"--seq={eff_seq}",
+                f"--max-turn-tokens={eff_turn_toks}",
             ]
             proc = subprocess.run(cmd, capture_output=True, text=True)
             parsed = parse_eval_done_line(proc.stdout + "\n" + proc.stderr)
             if proc.returncode != 0 or not parsed:
                 res.errors.append(
-                    f"base35 calibration eval failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}"
+                    f"Base-model calibration eval failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}"
                 )
                 res.checks["base35_calibration"] = {"ok": False, "returncode": proc.returncode}
             else:
@@ -319,7 +326,7 @@ def run_validity_gate(
                 }
                 if parsed["true_solve"] > max_base35_solve:
                     res.errors.append(
-                        f"Game is too easy for untrained base35: heldout true_solve={parsed['true_solve']:.2%} "
+                        f"Game is too easy for untrained base model: heldout true_solve={parsed['true_solve']:.2%} "
                         f"(must be <= {max_base35_solve:.0%})"
                     )
 

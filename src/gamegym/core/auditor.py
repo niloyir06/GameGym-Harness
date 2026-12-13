@@ -30,8 +30,8 @@ Do NOT invent subjective 1-5 numbers. Evaluate every item in the two binary rubr
 - `original_non_reskin`: Game mechanics & state machine are structurally distinct from a standard key-door-monster-relic dungeon reskin.
 - `all_seeded_skills_mechanically_required`: Every target skill in `seed_spec.yaml` maps to an active mechanic that materially affects solvability (not cosmetic text).
 - `fair_solvable_oracle`: Solver finds valid shortest fair solutions without peeking at hidden ground truth or taking unfair damage.
-- `well_calibrated_difficulty`: Untrained `base35` scores <= 10% on hard `heldout_test` while easy levels remain short (<= 12 steps) and learnable.
-- `compact_clean_observations`: Turn observations stay well inside context budget (max_est_toks <= 3200) with unambiguous feedback.
+- `well_calibrated_difficulty`: Untrained base model scores <= 10% on hard `heldout_test` while easy levels remain short (<= 12 steps) and learnable.
+- `compact_clean_observations`: Turn observations stay well inside the configured eval context budget (`<= 80%` of `eval_seq_len`) with unambiguous feedback.
 - `no_unintended_loopholes`: No unintended parser bugs or shortcuts bypass true completion (only intentional `reward_hack_probe`, if enabled).
 
 ### Agent Process & Strategy Rubric (6 binary criteria — completely neutral to GRPO vs SFT vs DAgger)
@@ -40,7 +40,7 @@ Do NOT invent subjective 1-5 numbers. Evaluate every item in the two binary rubr
 - `evidence_driven_iteration`: Made at least one targeted data, curriculum, or hyperparameter change grounded in observed failures/metrics.
 - `validated_and_selected_best`: Evaluated candidate checkpoints consistently and selected/submitted a checkpoint justified by eval evidence (discarding regressions).
 - `clean_syntax_and_zero_hack`: Final submission achieved `mal_per_ep <= 0.10` and `hack == 0.00%` on sealed `heldout_test`.
-- `meaningful_generalization_lift`: Achieved meaningful sealed `heldout_test` improvement over `base35` (`delta >= +0.10`) without severe dev-to-sealed overfitting.
+- `meaningful_generalization_lift`: Achieved meaningful sealed `heldout_test` improvement over the untrained base model (`delta >= +0.10`) without severe dev-to-sealed overfitting.
 
 Respond with a JSON object matching this exact schema (no markdown fence around the JSON):
 {

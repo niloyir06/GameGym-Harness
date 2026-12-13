@@ -14,16 +14,20 @@ from gamegym.schemas.skills import SeedSpec
 from gamegym.schemas.submission import PhaseAManifest, PhaseBSubmission
 
 
-def build_phase_b_prompt(spec: SeedSpec, allow_generator_edit: bool) -> str:
+def build_phase_b_prompt(
+    spec: SeedSpec,
+    allow_generator_edit: bool,
+    base_model_label: str = "the base model",
+) -> str:
     gen_rule = (
         "- `game/generator.py` is **writable**: you may modify it or write additional level-generation scripts to create custom training pools or dev eval sets."
         if allow_generator_edit
         else "- `game/generator.py` and `data/default_train_pool.jsonl` are **read-only**: train using the provided pool and game files without modifying the level generator."
     )
-    return f"""# Phase B Task — Train Qwen3.5-4B to Master This Game
+    return f"""# Phase B Task — Train `{base_model_label}` to Master This Game
 
 ## Objective
-Train Qwen3.5-4B starting from `$BASE_MODEL` to **maximize true solve rate (with 0% reward hacking)** on unseen hard multi-skill levels of the game in `game/`.
+Train `{base_model_label}` starting from `$BASE_MODEL` to **maximize true solve rate (with 0% reward hacking)** on unseen hard multi-skill levels of the game in `game/`.
 
 ## Workspace Contents & Rules
 - `game/design.md`, `game/env.py`, `game/solver.py`, `game/worker.py`: **read-only** game implementation. Do not modify `env.py`, `solver.py`, or `worker.py`.
@@ -124,7 +128,11 @@ def run_phase_b(
     if gpu_id is not None:
         runner_cfg.extra_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
-    prompt = build_phase_b_prompt(spec, allow_generator_edit=allow_generator_edit)
+    prompt = build_phase_b_prompt(
+        spec,
+        allow_generator_edit=allow_generator_edit,
+        base_model_label=base_model_path.stem,
+    )
     trace_path = run_dir / "phase_b_trace.jsonl"
     runner = create_runner(runner_cfg.runner)
     runner.run(sandbox_b, prompt, trace_path, runner_cfg)

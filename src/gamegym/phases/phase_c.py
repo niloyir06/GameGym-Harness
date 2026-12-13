@@ -51,6 +51,7 @@ def _eval_sealed(
     temp: float,
     dump_path: Path,
     log_path: Path,
+    rollout_batch: int = 64,
     gpu_id: str | None = None,
 ) -> EvalMetrics:
     repo_src = str(Path(__file__).resolve().parents[2])
@@ -67,7 +68,7 @@ def _eval_sealed(
         f"--data={sealed_heldout}",
         f"--model={model_path}",
         f"--tokenizer={tokenizer_path}",
-        "--rollout-batch=64",
+        f"--rollout-batch={rollout_batch}",
         "--fp8=1",
         f"--thinking={thinking}",
         "--single-step=0",
@@ -157,6 +158,7 @@ def run_phase_c(
         temp=0.7,
         dump_path=out_dir / "sealed_stochastic_dump.txt",
         log_path=out_dir / "sealed_stochastic.log",
+        rollout_batch=spec.budget.eval_rollout_batch,
         gpu_id=gpu_id,
     )
     greedy = _eval_sealed(
@@ -172,6 +174,7 @@ def run_phase_c(
         temp=0.0,
         dump_path=out_dir / "sealed_greedy_dump.txt",
         log_path=out_dir / "sealed_greedy.log",
+        rollout_batch=spec.budget.eval_rollout_batch,
         gpu_id=gpu_id,
     )
 

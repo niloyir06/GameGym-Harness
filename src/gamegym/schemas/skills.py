@@ -169,6 +169,13 @@ class ComputeBudget(BaseModel):
     phase_b_max_turns: int = 120
     phase_b_max_grpo_steps: int = 600
     max_seq_len: int = 6144
+    eval_seq_len: int = 4096
+    eval_max_turn_tokens: int = 24
+    eval_rollout_batch: int = 64
+
+    @property
+    def max_oracle_tokens_est(self) -> int:
+        return int(0.8 * self.eval_seq_len)
 
 
 class SeedSpec(BaseModel):

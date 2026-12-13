@@ -53,6 +53,12 @@ def cmd_run(args: argparse.Namespace) -> None:
     spec = SeedSpec.load_yaml(seed_local)
     if args.allow_generator_edit is not None:
         spec.allow_generator_edit = args.allow_generator_edit
+    if args.eval_seq_len is not None:
+        spec.budget.eval_seq_len = args.eval_seq_len
+    if args.eval_max_turn_tokens is not None:
+        spec.budget.eval_max_turn_tokens = args.eval_max_turn_tokens
+    if args.eval_rollout_batch is not None:
+        spec.budget.eval_rollout_batch = args.eval_rollout_batch
 
     scratch_dir = resolve_scratch_dir(spec.run_id, explicit=args.scratch_dir)
     state_path = local_run_dir / "state.json"
@@ -251,6 +257,9 @@ def main(argv: list[str] | None = None) -> None:
     sp_run.add_argument("--base-model", default=None)
     sp_run.add_argument("--tokenizer", default=None)
     sp_run.add_argument("--gpu", default=None)
+    sp_run.add_argument("--eval-seq-len", type=int, default=None, help="Override eval & gate context window (default 4096)")
+    sp_run.add_argument("--eval-max-turn-tokens", type=int, default=None, help="Override eval max tokens per turn (default 24)")
+    sp_run.add_argument("--eval-rollout-batch", type=int, default=None, help="Override eval KV-cache batch (e.g. 16 for 9B on 46GB)")
     sp_run.add_argument("--skip-gpu-calib", action="store_true")
     sp_run.set_defaults(func=cmd_run)
 

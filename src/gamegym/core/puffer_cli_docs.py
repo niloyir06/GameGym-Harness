@@ -8,8 +8,8 @@ This workspace provides the compiled `./puffer_llm` CUDA trainer/evaluator and a
 
 ## Available Environment Variables
 - `PUFFER_BIN`: path to the compiled `puffer_llm` binary
-- `BASE_MODEL`: path to the base BF16 model (`qwen35_4b_bf16.pufllm`)
-- `TOKENIZER`: path to the tokenizer (`qwen35_4b.puftok`)
+- `BASE_MODEL`: path to the base model checkpoint (`.pufllm`)
+- `TOKENIZER`: path to the matching tokenizer (`.puftok`)
 - `SCRATCH_DIR`: fast ephemeral local directory for large temporary checkpoints (`.pufckpt`) and merged `.pufllm` files (~8 GB each). Always write intermediate checkpoints and merged models to `$SCRATCH_DIR` rather than the root filesystem.
 
 ---
@@ -62,7 +62,7 @@ This workspace provides the compiled `./puffer_llm` CUDA trainer/evaluator and a
 ---
 
 ## 3. Optional Supervised Fine-Tuning (`sft`)
-`puffer_llm sft` accepts `.pufdata` v2 binary shards (`gamegym.core.pufdata_writer.write_pufdata_v2`):
+`puffer_llm sft` accepts `.pufdata` v2 binary shards. Use `gamegym.core.pufdata_writer.write_pufdata_v2(..., tokenizer_path=os.environ["TOKENIZER"])` (and `read_puftok_header(os.environ["TOKENIZER"])` to inspect exact `pad_id`, `eos_id`, and special token IDs for the active model):
 ```bash
 "$PUFFER_BIN" sft \\
   --model="$BASE_MODEL" \\

@@ -15,17 +15,24 @@ from gamegym.schemas.skills import SeedSpec, render_skill_brief
 from gamegym.schemas.submission import PhaseAManifest, atomic_write_json
 
 
-def build_phase_a_prompt(spec: SeedSpec, repair_errors: list[str] | None = None) -> str:
+def build_phase_a_prompt(
+    spec: SeedSpec,
+    repair_errors: list[str] | None = None,
+    base_model_label: str = "the base model",
+) -> str:
     skill_brief = render_skill_brief(spec)
+    eval_seq = spec.budget.eval_seq_len
+    max_oracle_toks = spec.budget.max_oracle_tokens_est
+    turn_toks = spec.budget.eval_max_turn_tokens
     prompt = f"""# Phase A Task — Build a Verifiable Text-Based Game
 
 {skill_brief}
 
 ## Deliverables (create inside this workspace)
-1. `game/design.md` — concise specification of the game rules, single-line action grammar (6–10 verbs, concise `<24` tokens per action), win/loss conditions, and explicit mapping of each target skill (`S1..S{len(spec.skills)}`) to its game mechanic.
+1. `game/design.md` — concise specification of the game rules, single-line action grammar (6–10 verbs, concise `<{turn_toks}` tokens per action), win/loss conditions, and explicit mapping of each target skill (`S1..S{len(spec.skills)}`) to its game mechanic.
 2. `game/env.py` — pure deterministic Python implementing `gamegym.schemas.game_contract.BaseTextGame` and exposing a zero-argument `create_game() -> BaseTextGame` function.
    - Must never crash on arbitrary/malformed text inputs (increment `n_malformed` / `n_invalid` and return a clear observation).
-   - Observations must be concise so a complete episode fits comfortably inside `4096` tokens.
+   - Observations must be concise so a complete episode fits comfortably inside `{eval_seq}` tokens.
 3. `game/solver.py` — fair shortest-path oracle solver (`solve(level) -> list[str] | None`) returning an optimal sequence of valid single-line commands that achieves `true_solve=True` with zero unfair damage/deaths and zero reward hacks.
 4. `game/generator.py` — parametric level generator CLI producing JSONL files where every line is a JSON level dict containing:
    - `"tags"`: list of skill tags exercised (e.g., `["S1"]`, `["S1", "S3"]`)
@@ -51,10 +58,10 @@ def build_phase_a_prompt(spec: SeedSpec, repair_errors: list[str] | None = None)
 
 ## Objective Acceptance Criteria (verified automatically after you finish)
 - Zero crashes and exact determinism across 500 random + malformed fuzz actions.
-- 100% of `data/heldout_test.jsonl` levels replay cleanly through `oracle_actions` (`true_solve=True, death=False, hack=False`) within `< 3,200` estimated tokens.
+- 100% of `data/heldout_test.jsonl` levels replay cleanly through `oracle_actions` (`true_solve=True, death=False, hack=False`) within `< {max_oracle_toks:,}` estimated tokens.
 - All target skill tags (`S1..S{len(spec.skills)}`) appear in `data/heldout_test.jsonl`.
 - Zero canonical hash overlap between `data/default_train_pool.jsonl` and `data/heldout_test.jsonl`.
-- Untrained `base35` Qwen3.5-4B scores `<= 10%` on `data/heldout_test.jsonl` (genuinely challenging, not trivial).
+- Untrained `{base_model_label}` scores `<= 10%` on `data/heldout_test.jsonl` (genuinely challenging, not trivial).
 """
     if repair_errors:
         err_lines = "\n".join(f"- {e}" for e in repair_errors)
@@ -99,8 +106,9 @@ def run_phase_a(
     repair_errors: list[str] | None = None
     last_gate = None
 
+    base_label = base_model_path.stem if base_model_path else "the base model"
     for attempt in range(1, max_repair_attempts + 1):
-        prompt = build_phase_a_prompt(spec, repair_errors=repair_errors)
+        prompt = build_phase_a_prompt(spec, repair_errors=repair_errors, base_model_label=base_label)
         res = runner.run(sandbox_a, prompt, trace_path, runner_cfg)
 
         if runner_cfg.runner in ("antigravity", "manual"):

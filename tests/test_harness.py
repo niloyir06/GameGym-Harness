@@ -266,14 +266,25 @@ def test_sandbox_isolation_and_generator_switch(tmp_path: Path):
 
 
 def test_pufdata_v2_writer(tmp_path: Path):
+    from gamegym.core.pufdata_writer import PUFTOK_MAGIC, read_puftok_header
+
     assert PUFDATA_MAGIC == 0x54444650  # 'PFDT'
+    # Build synthetic Qwen3.5-style .puftok header with pad_id=248044
+    tok_p = tmp_path / "mock_qwen35.puftok"
+    tok_p.write_bytes(struct.pack("<2I12i", PUFTOK_MAGIC, 1, 248320, 0, 0, 0, 0, 1, 248044, 248044, 248045, 248046, 248047, 248048))
+    hdr = read_puftok_header(tok_p)
+    assert hdr["pad_id"] == 248044 and hdr["eos_id"] == 248044
+
     out = tmp_path / "sft.pufdata"
-    n = write_pufdata_v2(out, [([10, 20, 30, 40], [0.0, 0.0, 1.0, 1.0])], seq_len=8, pad_id=0)
+    n = write_pufdata_v2(out, [([10, 20, 30, 40], [0.0, 0.0, 1.0, 1.0])], seq_len=8, tokenizer_path=tok_p)
     assert n == 1
     raw = out.read_bytes()
     magic, ver, nseq, slen = struct.unpack("<4I", raw[:16])
     assert (magic, ver, nseq, slen) == (PUFDATA_MAGIC, 2, 1, 8)
     assert len(raw) == 16 + 5 * 1 * 8 * 4
+    # Positions 4..7 in tok array must be padded with 248044 from .puftok header
+    toks_written = struct.unpack("<8i", raw[16 : 16 + 32])
+    assert toks_written == (10, 20, 30, 40, 248044, 248044, 248044, 248044)
 
 
 def test_rubric_audit_summary_and_vendored_puffer_llm():
