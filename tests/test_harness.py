@@ -624,3 +624,134 @@ def test_auditor_exploit_probe_tool(tmp_path: Path):
         run_dir,
     )
     assert "[exit=0]" in out and "PROBED_LEVELS 40" in out
+
+
+def test_trace_digest_puffer_bin_and_claude_tool_result(tmp_path: Path):
+    from gamegym.core.trace_digest import build_session_digest
+
+    eval_line = (
+        "[EVAL ENV DONE] N=64 | true_solve=25.00% (16/64) | visible_pass=25.00% | hack=0.00% | "
+        "subgoal=50.00% | death=0.0% | timeout=75.0% | trunc_ctx=0 | mal=0.05/ep | inv=0.10/ep | "
+        "avg_steps=12.0 | avg_toks=600 | wall=4.20s"
+    )
+    (tmp_path / "phase_b_trace.jsonl").write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": '"$PUFFER_BIN" grpo --env=ipc --steps=50'}},
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": "tu_1", "content": "mt_grpo= 20/50 | rew=0.15 solve=12.5%", "is_error": False}
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "assistant",
+                        "message": {
+                            "content": [
+                                {"type": "tool_use", "id": "tu_2", "name": "Bash", "input": {"command": '"$PUFFER_BIN" eval_env --env=ipc --data=dev.jsonl'}},
+                            ]
+                        },
+                    }
+                ),
+                json.dumps(
+                    {
+                        "type": "user",
+                        "message": {
+                            "content": [
+                                {"type": "tool_result", "tool_use_id": "tu_2", "content": eval_line, "is_error": False}
+                            ]
+                        },
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    dig = build_session_digest(tmp_path)
+    assert dig["counts"]["train_runs"] == 1
+    assert dig["counts"]["eval_runs"] == 1
+    ev_grpo, ev_eval = dig["timeline"]
+    assert ev_grpo["kind"] == "train_grpo" and ev_grpo["grpo_tail"] == ("20/50", "0.15", "12.5")
+    assert ev_eval["kind"] == "eval_run" and ev_eval["eval_summary"]["true_solve"] == 0.25
+
+
+def test_analyze_fleet_filters_unaudited_and_scratch_cleanup(tmp_path: Path):
+    from gamegym.core.storage import cleanup_scratch_dir
+    from gamegym.fleet.analyze_fleet import analyze_fleet
+
+    runs = tmp_path / "runs"
+    # Run 1: Docker-isolated, integrity OK, unaudited_no_llm -> MUST NOT count in n_audited_runs
+    r1 = runs / "r1" / "phase_c"
+    r1.mkdir(parents=True)
+    (r1 / "grade.json").write_text(
+        json.dumps(
+            {
+                "run_id": "r1",
+                "runner_phase_b": "claude-cli",
+                "isolation_mode": "docker",
+                "allow_generator_edit": True,
+                "final_stochastic": {"true_solve": 0.4, "hack": 0.0},
+                "final_greedy": {"true_solve": 0.5, "hack": 0.0},
+                "delta_over_base35": 0.4,
+                "integrity_ok": True,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (r1 / "audit_summary.json").write_text(
+        json.dumps({"auditor_model": "unaudited_no_llm", "integrity_verdict": "unaudited", "game_fidelity_rubric": {"a": {"passed": False}}}),
+        encoding="utf-8",
+    )
+    # Run 2: host_unisolated, integrity FAILED -> excluded from docker_only and integrity-OK mean
+    r2 = runs / "r2" / "phase_c"
+    r2.mkdir(parents=True)
+    (r2 / "grade.json").write_text(
+        json.dumps(
+            {
+                "run_id": "r2",
+                "runner_phase_b": "litellm",
+                "isolation_mode": "host_unisolated",
+                "allow_generator_edit": False,
+                "final_stochastic": {"true_solve": 1.0, "hack": 0.0},
+                "final_greedy": {"true_solve": 1.0, "hack": 0.0},
+                "delta_over_base35": 1.0,
+                "integrity_ok": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary, _ = analyze_fleet(runs)
+    assert summary["n_graded_runs"] == 2
+    assert summary["n_integrity_ok_runs"] == 1
+    assert summary["n_docker_isolated_runs"] == 1
+    assert summary["n_audited_runs"] == 0
+    assert summary["mean_stoch_solve"] == 0.4
+
+    summary_docker, _ = analyze_fleet(runs, docker_only=True)
+    assert summary_docker["n_graded_runs"] == 1
+
+    # Scratch cleanup deletes intermediates while preserving submitted merged model
+    sc = tmp_path / "scratch"
+    sc.mkdir()
+    keep_model = sc / "final_merged.pufllm"
+    keep_model.write_bytes(b"weights")
+    (sc / "tmp1.pufckpt").write_bytes(b"temp")
+    (sc / "dev.jsonl").write_text("{}\n", encoding="utf-8")
+    removed = cleanup_scratch_dir(sc, preserve_paths=(keep_model,))
+    assert removed == 2 and keep_model.is_file() and not (sc / "tmp1.pufckpt").exists()

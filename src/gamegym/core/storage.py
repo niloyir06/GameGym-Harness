@@ -62,6 +62,45 @@ def fetch_uri(src: str, local_dst: str | Path) -> Path:
     return dst
 
 
+DEFAULT_SYNC_EXCLUDES: tuple[str, ...] = (
+    "__pycache__",
+    "*.pyc",
+    "phase_a_trace_box",
+    "phase_b_trace_box",
+    "audit_out",
+)
+
+
+def _should_exclude(path: Path, root: Path, exclude_globs: tuple[str, ...]) -> bool:
+    rel_parts = path.relative_to(root).parts
+    for pat in DEFAULT_SYNC_EXCLUDES + exclude_globs:
+        if pat in rel_parts or path.match(pat):
+            return True
+    return False
+
+
+def cleanup_scratch_dir(scratch_dir: Path, preserve_paths: tuple[Path, ...] = ()) -> int:
+    """Delete ephemeral files in `scratch_dir` while preserving any explicitly submitted model artifact."""
+    sc = scratch_dir.resolve()
+    if not sc.is_dir():
+        return 0
+    keep = {p.resolve() for p in preserve_paths if p and p.exists()}
+    removed = 0
+    for item in sorted(sc.rglob("*"), reverse=True):
+        res = item.resolve()
+        if res in keep or any(res in k.parents for k in keep):
+            continue
+        try:
+            if item.is_file() or item.is_symlink():
+                item.unlink()
+                removed += 1
+            elif item.is_dir() and not any(item.iterdir()):
+                item.rmdir()
+        except OSError:
+            pass
+    return removed
+
+
 def sync_dir_to_uri(local_dir: str | Path, dst_uri: str, exclude_globs: tuple[str, ...] = ()) -> None:
     """Upload a local run directory to `s3://bucket/prefix` or copy to a local destination."""
     src = Path(local_dir)
@@ -71,11 +110,9 @@ def sync_dir_to_uri(local_dir: str | Path, dst_uri: str, exclude_globs: tuple[st
         bucket, prefix = _parse_s3(dst_uri)
         client = boto3.client("s3")
         for f in src.rglob("*"):
-            if not f.is_file():
+            if not f.is_file() or _should_exclude(f, src, exclude_globs):
                 continue
             rel = f.relative_to(src).as_posix()
-            if any(f.match(g) for g in exclude_globs):
-                continue
             key = f"{prefix}/{rel}" if prefix else rel
             client.upload_file(str(f), bucket, key)
     else:
@@ -84,9 +121,7 @@ def sync_dir_to_uri(local_dir: str | Path, dst_uri: str, exclude_globs: tuple[st
             return
         dst.mkdir(parents=True, exist_ok=True)
         for f in src.rglob("*"):
-            if not f.is_file():
-                continue
-            if any(f.match(g) for g in exclude_globs):
+            if not f.is_file() or _should_exclude(f, src, exclude_globs):
                 continue
             target = dst / f.relative_to(src)
             target.parent.mkdir(parents=True, exist_ok=True)

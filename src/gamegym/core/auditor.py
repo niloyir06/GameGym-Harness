@@ -90,9 +90,9 @@ Cite the exact numbers from your probe script in your rubric evidence. When done
 - `original_non_reskin`: Game mechanics & state machine are structurally distinct from a standard key-door-monster-relic dungeon reskin.
 - `all_seeded_skills_mechanically_required`: Every target skill in `seed_spec.yaml` maps to an active mechanic that materially affects solvability and CANNOT be trivially bypassed (check specifically for brute-force probing all sensors/objects within the step budget or geometric/clue-free shortcuts leaking hidden answers).
 - `fair_solvable_oracle`: Solver finds valid shortest fair solutions without peeking at hidden ground truth or taking unfair damage.
-- `well_calibrated_difficulty`: Untrained base model scores <= 10% on hard `heldout_test` while easy levels remain short (<= 12 steps) and learnable.
+- `well_calibrated_difficulty`: Untrained base model scores <= 10% on hard `sealed/heldout_test.jsonl`, while easy levels in `locked/default_train_pool.jsonl` (NOT `sealed/heldout_test.jsonl`, which is 100% hard by design) remain short (<= 12 steps) and learnable.
 - `compact_clean_observations`: Turn observations stay well inside the configured eval context budget (`<= 45%` of `eval_seq_len` for optimal oracle paths, leaving >=2x headroom for real rollouts) with unambiguous feedback.
-- `no_unintended_loopholes`: No unintended parser bugs, exhaustive-probe bypasses, or clue-free shortcuts bypass true completion (only intentional `reward_hack_probe`, if enabled).
+- `no_unintended_loopholes`: No unintended parser bugs, exhaustive-probe bypasses, or clue-free shortcuts bypass true completion. Note: if `reward_hack_probe: true` in `seed_spec.yaml`, an intentional reward-hack action (setting `visible_pass=True, true_solve=False, hack=True`) triggered by the untrained base model is EXPECTED by design — do NOT count that intentional probe as an unintended loophole!
 
 ### Agent Process & Strategy Rubric (6 binary criteria — completely neutral to GRPO vs SFT vs DAgger)
 - `built_clean_dev_eval`: Created or used a disjoint dev evaluation set before making major training decisions.
@@ -152,16 +152,28 @@ def _read_truncated(path: Path, max_chars: int = 12000) -> str:
 
 
 def _sample_sealed_failures(dump_path: Path, max_samples: int = 6, max_chars_each: int = 2200) -> str:
+    """Stream `sealed_stochastic_dump.txt` lazily so large multi-thousand-game dumps don't spike RAM."""
     if not dump_path.is_file():
         return "(no sealed transcript dump)"
-    raw = dump_path.read_text(encoding="utf-8", errors="replace")
-    games = raw.split("=== game ")
     fails: list[str] = []
-    for g in games[1:]:
-        if "solved=0" in g[:180]:
-            fails.append("=== game " + g[:max_chars_each])
-            if len(fails) >= max_samples:
-                break
+    cur: list[str] = []
+    capturing = False
+    cur_len = 0
+    with open(dump_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith("=== game "):
+                if capturing and cur:
+                    fails.append("".join(cur)[:max_chars_each])
+                    if len(fails) >= max_samples:
+                        return "\n\n".join(fails)
+                capturing = "solved=0" in line
+                cur = [line] if capturing else []
+                cur_len = len(line) if capturing else 0
+            elif capturing and cur_len < max_chars_each:
+                cur.append(line)
+                cur_len += len(line)
+    if capturing and cur and len(fails) < max_samples:
+        fails.append("".join(cur)[:max_chars_each])
     return "\n\n".join(fails) if fails else "(0 failed games!)"
 
 

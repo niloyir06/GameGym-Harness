@@ -15,6 +15,7 @@ def _extract_tool_events(trace_path: Path, phase: str) -> list[dict[str, Any]]:
     if not trace_path.is_file():
         return []
     events: list[dict[str, Any]] = []
+    pending_claude: dict[str, dict[str, Any]] = {}
     turn = 0
     with open(trace_path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
@@ -38,7 +39,7 @@ def _extract_tool_events(trace_path: Path, phase: str) -> list[dict[str, Any]]:
                 if rec:
                     events.append(rec)
             elif kind == "assistant" and isinstance(obj.get("message"), dict):
-                # Claude Code stream-json format
+                # Claude Code stream-json format (tool_use paired with subsequent user tool_result)
                 msg = obj["message"]
                 content = msg.get("content") or []
                 text_buf = ""
@@ -60,6 +61,38 @@ def _extract_tool_events(trace_path: Path, phase: str) -> list[dict[str, Any]]:
                         )
                         if rec:
                             events.append(rec)
+                            tid = blk.get("id")
+                            if tid:
+                                pending_claude[str(tid)] = rec
+            elif kind == "user" and isinstance(obj.get("message"), dict):
+                # Pair Claude Code tool_result outputs & errors back onto the matching tool_use event
+                content = obj["message"].get("content") or []
+                if isinstance(content, list):
+                    for blk in content:
+                        if not isinstance(blk, dict) or blk.get("type") != "tool_result":
+                            continue
+                        tid = str(blk.get("tool_use_id") or "")
+                        rec = pending_claude.pop(tid, None)
+                        if rec is None:
+                            continue
+                        raw_c = blk.get("content")
+                        if isinstance(raw_c, list):
+                            out_txt = "\n".join(str(x.get("text", "")) for x in raw_c if isinstance(x, dict))
+                        else:
+                            out_txt = str(raw_c or "")
+                        is_err = bool(blk.get("is_error", False))
+                        rec["returncode"] = 1 if is_err else 0
+                        if is_err and out_txt:
+                            rec["error_tail"] = out_txt[-400:]
+                        if rec.get("kind") in ("bash", "train_grpo", "train_sft", "eval_run", "model_merge", "transcript_inspect"):
+                            parsed_eval = parse_eval_done_line(out_txt)
+                            if parsed_eval:
+                                rec["eval_summary"] = {k: v for k, v in parsed_eval.items() if k != "solved_bits"}
+                            mt_matches = re.findall(
+                                r"mt_grpo=\s*(\d+/\d+)\s*\|\s*rew=([0-9.-]+)\s*solve=([0-9.]+)%", out_txt
+                            )
+                            if mt_matches:
+                                rec["grpo_tail"] = mt_matches[-1]
             elif kind == "item.completed" and isinstance(obj.get("item"), dict):
                 # OpenAI Codex CLI (`codex exec --json`) format
                 item = obj["item"]
@@ -112,11 +145,12 @@ def _classify_raw_tool(
         if not cmd:
             return None
         ev_kind = "bash"
-        if "puffer_llm" in cmd and " grpo " in f" {cmd} ":
+        has_puffer = ("puffer_llm" in cmd) or ("PUFFER_BIN" in cmd)
+        if has_puffer and re.search(r"(?:^|\s)grpo(?:\s|$)", cmd):
             ev_kind = "train_grpo"
-        elif "puffer_llm" in cmd and " sft " in f" {cmd} ":
+        elif has_puffer and re.search(r"(?:^|\s)sft(?:\s|$)", cmd):
             ev_kind = "train_sft"
-        elif "puffer_llm" in cmd and ("eval_env" in cmd or "eval_dungeon" in cmd):
+        elif has_puffer and ("eval_env" in cmd or "eval_dungeon" in cmd):
             ev_kind = "eval_run"
         elif "--out=" in cmd and "--resume=" in cmd:
             ev_kind = "model_merge"

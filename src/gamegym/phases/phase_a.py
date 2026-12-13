@@ -140,16 +140,14 @@ def _seal_heldout_with_secret_seed(
                 for lv in filtered:
                     fh.write(json.dumps(lv, ensure_ascii=False) + "\n")
 
-    # Re-verify the freshly sealed heldout file (oracle replay, uniqueness, coverage, overlap, calibration)
+    # Re-verify the freshly sealed heldout file (oracle replay, uniqueness, coverage, overlap, random baseline);
+    # GPU calibration already ran during Phase A gate and Phase C runs full 3-seed base eval on this exact sealed file.
     sealed_gate = run_validity_gate(
         spec=spec,
         game_dir=locked_game,
         heldout_path=sealed_heldout,
         default_pool_path=default_pool_dst if (default_pool_dst and default_pool_dst.is_file()) else None,
-        puffer_bin=puffer_bin,
-        base_model_path=base_model_path,
-        tokenizer_path=tokenizer_path,
-        skip_gpu_calib=skip_gpu_calib,
+        skip_gpu_calib=True,
         check_generator_seed=False,
     )
     if not sealed_gate.ok:
@@ -194,9 +192,11 @@ def run_phase_a(
 
     repair_errors: list[str] | None = None
     last_gate = None
+    attempts_used = 0
 
     base_label = base_model_path.stem if base_model_path else "the base model"
     for attempt in range(1, max_repair_attempts + 1):
+        attempts_used = attempt
         prompt = build_phase_a_prompt(spec, repair_errors=repair_errors, base_model_label=base_label)
         if docker_image:
             (sandbox_a / "TASK.md").write_text(prompt, encoding="utf-8")
@@ -272,6 +272,10 @@ def run_phase_a(
     sealed_dir.mkdir(parents=True, exist_ok=True)
     sealed_heldout = sealed_dir / "heldout_test.jsonl"
 
+    # Preserve candidate GPU base calibration before secret-seed structural re-check
+    cand_base_solve = last_gate.base35_heldout_solve
+    cand_base_check = last_gate.checks.get("base35_calibration")
+
     # Regenerate sealed heldout_test with a fresh harness-only secret random seed so Phase B can NEVER rebuild it
     sealed_by_harness, sealed_gate = _seal_heldout_with_secret_seed(
         spec=spec,
@@ -283,6 +287,11 @@ def run_phase_a(
         tokenizer_path=tokenizer_path,
         skip_gpu_calib=skip_gpu_calib,
     )
+    if cand_base_solve is not None:
+        sealed_gate.base35_heldout_solve = cand_base_solve
+    if cand_base_check is not None:
+        sealed_gate.checks["base35_calibration"] = cand_base_check
+    sealed_gate.checks["phase_a_attempts"] = {"attempts": attempts_used}
     last_gate = sealed_gate
 
     # Delete Phase A's temporary heldout copy so no heldout file lingers in sandbox_a/

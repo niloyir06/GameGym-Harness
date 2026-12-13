@@ -37,19 +37,28 @@ class GateResult:
 
 
 def load_game_factory(game_dir: Path):
-    """Import `game_dir/env.py` and return its `create_game()` callable."""
+    """Import `game_dir/env.py` cleanly without stale sibling `sys.modules` collisions across games."""
     env_py = game_dir / "env.py"
     if not env_py.is_file():
         raise FileNotFoundError(f"Missing required game file: {env_py}")
+    gd_res = game_dir.resolve()
+    # Evict stale sibling module names (e.g. `solver`) if cached from a different game directory
+    sibling_stems = {p.stem for p in gd_res.glob("*.py") if p.stem != "__init__"}
+    for mod_name in list(sibling_stems):
+        existing = sys.modules.get(mod_name)
+        mod_file = getattr(existing, "__file__", None)
+        if mod_file and Path(mod_file).resolve().parent != gd_res:
+            sys.modules.pop(mod_name, None)
+
     spec = importlib.util.spec_from_file_location("_gamegym_target_env", str(env_py))
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load module spec for {env_py}")
     mod = importlib.util.module_from_spec(spec)
-    sys.path.insert(0, str(game_dir))
+    sys.path.insert(0, str(gd_res))
     try:
         spec.loader.exec_module(mod)
     finally:
-        if sys.path and sys.path[0] == str(game_dir):
+        if sys.path and sys.path[0] == str(gd_res):
             sys.path.pop(0)
     if not hasattr(mod, "create_game"):
         raise AttributeError("env.py must define a zero-argument `create_game() -> BaseTextGame` function")
@@ -260,11 +269,11 @@ def run_validity_gate(
             f"tighten max_steps so brute-force probing does not bypass skill mechanics"
         )
 
-    # 2b. Game-Agnostic Random-Action Baseline Check (catches trivially winnable / accidental-win games)
+    # 2b. Game-Agnostic Random-Action Baseline Check (stratified random sample across heldout)
     rand_n = min(32, len(heldout))
     rand_solved = 0
     rand_pool = list(dict.fromkeys(action_vocab)) or garbage_pool
-    for lv in heldout[:rand_n]:
+    for lv in rng.sample(heldout, rand_n):
         g = game_factory()
         g.reset(lv)
         for _ in range(g.max_turns()):

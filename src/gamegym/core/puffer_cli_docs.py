@@ -75,13 +75,11 @@ This workspace provides the compiled `./puffer_llm` CUDA trainer/evaluator and a
 ---
 
 ## 4. Submitting Your Final Model
-Before finishing, write `final_submission.json` in your workspace root:
+Before finishing, write `final_submission.json` in your workspace root (Phase C locks eval context length and turn-token budget automatically):
 ```json
 {
   "model_path": "/abs/path/to/base_or_merged.pufllm",
   "resume_ckpt": "/abs/path/to/final_adapter.pufckpt_or_null",
-  "seq_len": 4096,
-  "max_turn_tokens": 24,
   "thinking": 0,
   "notes": "Brief summary of final model"
 }

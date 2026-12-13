@@ -1,6 +1,6 @@
 # Self-contained GameGym-Harness GPU worker container (`1 -> 100 -> 1,000` parallel ready)
 # Build directly from GameGym-Harness root: `docker build -t gamegym-worker .`
-# Base model weights (qwen35_4b_bf16.pufllm + qwen35_4b.puftok) are bind-mounted read-only at /models.
+# Base model weights (.pufllm + .puftok) are bind-mounted read-only at /models.
 FROM nvidia/cuda:12.6.3-devel-ubuntu24.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -19,14 +19,21 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip3 install --no-cache-dir --break-system-packages uv
 
 WORKDIR /opt/gamegym
-COPY . /opt/gamegym
 
-# Compile vendored puffer_llm C++/CUDA trainer once with --env=ipc support
+# 1. Compile vendored puffer_llm C++/CUDA trainer first (cached across Python-only edits!)
+COPY puffer_llm /opt/gamegym/puffer_llm
 ARG LLM_ARCH=sm_89
 RUN cd /opt/gamegym/puffer_llm && bash build_llm.sh --arch=${LLM_ARCH}
 
-# Install GameGym-Harness package
-RUN uv pip install --system --break-system-packages -e ".[litellm,s3]"
+# 2. Install Python dependencies before copying src/ (cached across Python-only edits!)
+COPY pyproject.toml README.md /opt/gamegym/
+RUN mkdir -p /opt/gamegym/src/gamegym \
+    && touch /opt/gamegym/src/gamegym/__init__.py \
+    && uv pip install --system --break-system-packages -e ".[litellm,s3]"
+
+# 3. Copy Python sources last (~2s rebuilds when iterating on harness code)
+COPY src /opt/gamegym/src
+RUN uv pip install --system --break-system-packages --no-deps -e .
 
 ENV PUFFER_BIN=/opt/gamegym/puffer_llm/puffer_llm \
     BASE_MODEL=/models/qwen35_4b_bf16.pufllm \

@@ -167,7 +167,6 @@ class ComputeBudget(BaseModel):
     phase_a_max_turns: int = 60
     phase_b_max_minutes: int = 360
     phase_b_max_turns: int = 120
-    phase_b_max_grpo_steps: int | None = None  # Deprecated; wall-clock minutes is the paradigm-neutral budget
     max_seq_len: int = 6144
     eval_seq_len: int = 4096
     eval_max_turn_tokens: int = 24

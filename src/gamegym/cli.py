@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from gamegym.core.auditor import run_session_audit
-from gamegym.core.storage import fetch_uri, is_s3_uri, resolve_scratch_dir, sync_dir_to_uri
+from gamegym.core.storage import cleanup_scratch_dir, fetch_uri, is_s3_uri, resolve_scratch_dir, sync_dir_to_uri
 from gamegym.fleet.analyze_fleet import analyze_fleet
 from gamegym.fleet.harbor_export import export_harbor_task
 from gamegym.fleet.launcher import launch_local_fleet
@@ -92,7 +92,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 max_turns=spec.budget.phase_a_max_turns,
                 max_minutes=spec.budget.phase_a_max_minutes,
             )
-            run_phase_a(
+            manifest_a = run_phase_a(
                 spec=spec,
                 run_dir=local_run_dir,
                 scratch_dir=scratch_dir,
@@ -102,6 +102,9 @@ def cmd_run(args: argparse.Namespace) -> None:
                 tokenizer_path=tokenizer,
                 skip_gpu_calib=args.skip_gpu_calib,
                 docker_image=args.docker_image,
+            )
+            state.phase_a_attempts = int(
+                (manifest_a.gate_report.get("checks", {}).get("phase_a_attempts") or {}).get("attempts", 1)
             )
             state.phase_a_status = "done"
             state.error = None
@@ -197,6 +200,13 @@ def cmd_run(args: argparse.Namespace) -> None:
             state.phase_c_status = "done"
             state.error = None
             state.save(state_path)
+            if args.cleanup_scratch:
+                keep: list[Path] = []
+                mp = Path(submission.model_path)
+                if mp.is_file() and mp.resolve().is_relative_to(scratch_dir.resolve()):
+                    keep.append(mp)
+                n_rm = cleanup_scratch_dir(scratch_dir, preserve_paths=tuple(keep))
+                print(f"[scratch cleanup] removed {n_rm} ephemeral files from {scratch_dir} (preserved {len(keep)})")
             print(
                 f"[Phase C DONE] {spec.run_id} | stoch={grade.final_stochastic.true_solve:.2%} | "
                 f"greedy={grade.final_greedy.true_solve:.2%} | delta={grade.delta_over_base35:+.2%} | "
@@ -219,7 +229,7 @@ def cmd_fleet(args: argparse.Namespace) -> None:
 
 
 def cmd_analyze(args: argparse.Namespace) -> None:
-    summary, md = analyze_fleet(Path(args.runs_dir))
+    summary, md = analyze_fleet(Path(args.runs_dir), docker_only=args.docker_only)
     if args.out:
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -353,7 +363,8 @@ def main(argv: list[str] | None = None) -> None:
     sp_run.add_argument("--eval-seq-len", type=int, default=None, help="Override eval & gate context window (default 4096)")
     sp_run.add_argument("--eval-max-turn-tokens", type=int, default=None, help="Override eval max tokens per turn (default 24)")
     sp_run.add_argument("--eval-rollout-batch", type=int, default=None, help="Override eval KV-cache batch (e.g. 16 for 9B on 46GB)")
-    sp_run.add_argument("--docker-image", default=None, help="Run Phase B inside an isolated Docker container (zero mount of sealed/locked)")
+    sp_run.add_argument("--docker-image", default=None, help="Run Phase A/B/C inside isolated Docker containers")
+    sp_run.add_argument("--cleanup-scratch", action="store_true", help="Delete ephemeral scratch files after Phase C completes")
     sp_run.add_argument("--skip-gpu-calib", action="store_true")
     sp_run.set_defaults(func=cmd_run)
 
@@ -368,6 +379,7 @@ def main(argv: list[str] | None = None) -> None:
     sp_an = sub.add_parser("analyze", help="Roll up sealed grades & self-interventions across runs")
     sp_an.add_argument("--runs-dir", required=True)
     sp_an.add_argument("--out", default=None)
+    sp_an.add_argument("--docker-only", action="store_true", help="Only include Docker-isolated runs")
     sp_an.set_defaults(func=cmd_analyze)
 
     sp_hb = sub.add_parser("export-harbor", help="Export a locked Phase A game as a Docker Harbor task")
