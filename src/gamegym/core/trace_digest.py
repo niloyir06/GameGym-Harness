@@ -26,7 +26,7 @@ def _extract_tool_events(trace_path: Path, phase: str) -> list[dict[str, Any]]:
             except Exception:
                 continue
 
-            # Support both our unified litellm trace format and claude/codex/gemini stream-json formats
+            # Support LiteLLM, Claude Code, Codex CLI (`codex exec --json`), and Gemini CLI (`--output-format stream-json`)
             kind = obj.get("event") or obj.get("type") or ""
             if kind in ("tool_call", "assistant_tool_call"):
                 turn += 1
@@ -60,6 +60,40 @@ def _extract_tool_events(trace_path: Path, phase: str) -> list[dict[str, Any]]:
                         )
                         if rec:
                             events.append(rec)
+            elif kind == "item.completed" and isinstance(obj.get("item"), dict):
+                # OpenAI Codex CLI (`codex exec --json`) format
+                item = obj["item"]
+                itype = str(item.get("type") or "")
+                if itype == "command_execution":
+                    turn += 1
+                    rec = _classify_raw_tool(
+                        phase,
+                        turn,
+                        "bash",
+                        {"command": str(item.get("command") or "")},
+                        str(item.get("aggregated_output") or ""),
+                        item.get("exit_code"),
+                        "",
+                    )
+                    if rec:
+                        events.append(rec)
+                elif itype == "file_change":
+                    for ch in item.get("changes") or []:
+                        if isinstance(ch, dict) and ch.get("path"):
+                            turn += 1
+                            rec = _classify_raw_tool(
+                                phase, turn, "edit_file", {"path": str(ch["path"])}, "", 0, ""
+                            )
+                            if rec:
+                                events.append(rec)
+            elif kind == "tool_use" and (obj.get("tool_name") or obj.get("name")):
+                # Gemini CLI (`gemini --output-format stream-json`) format
+                turn += 1
+                tool_name = str(obj.get("tool_name") or obj.get("name") or "")
+                params = obj.get("parameters") or obj.get("args") or obj.get("input") or {}
+                rec = _classify_raw_tool(phase, turn, tool_name, params, "", None, "")
+                if rec:
+                    events.append(rec)
     return events
 
 
@@ -73,7 +107,7 @@ def _classify_raw_tool(
     reasoning: str,
 ) -> dict[str, Any] | None:
     t = tool.lower()
-    if t in ("bash", "run_command", "shell"):
+    if t in ("bash", "run_command", "shell", "run_shell_command"):
         cmd = str(args.get("command") or args.get("cmd") or "")
         if not cmd:
             return None
@@ -103,7 +137,7 @@ def _classify_raw_tool(
             "error_tail": output[-400:] if (returncode not in (None, 0)) else "",
             "reasoning_snippet": reasoning.strip()[-400:],
         }
-    if t in ("write_file", "edit_file", "write", "edit"):
+    if t in ("write_file", "edit_file", "write", "edit", "replace"):
         path = str(args.get("path") or args.get("file_path") or "")
         return {
             "phase": phase,

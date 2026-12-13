@@ -97,12 +97,50 @@ if __name__ == "__main__":
 '''
 
 
+MINI_GENERATOR = '''
+import argparse, json, random, sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from env import create_game
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--split", choices=("train", "heldout"), default="heldout")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--count", type=int, default=8)
+    p.add_argument("--out", required=True)
+    args = p.parse_args()
+    rng = random.Random(args.seed)
+    rows = []
+    for i in range(args.count):
+        init = rng.randrange(8)
+        tgt = (init ^ rng.randint(1, 7))
+        bg = 4 + (i % 2)
+        lv = {
+            "init": init, "target": tgt, "budget": bg, "max_steps": 10,
+            "nonce": f"{args.seed}_{i}",
+            "tags": ["S1", "S2", "S3"] if args.split == "heldout" else [f"S{(i % 3) + 1}"],
+            "hard": (args.split == "heldout"),
+            "drill": 0,
+        }
+        g = create_game()
+        g.reset(lv)
+        lv["oracle_actions"] = g.oracle_solve_current()
+        rows.append(lv)
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+    Path(args.out).write_text("\\n".join(json.dumps(x) for x in rows) + "\\n", encoding="utf-8")
+
+if __name__ == "__main__":
+    main()
+'''
+
+
 def _make_valid_game_dir(tmp_path: Path):
     game_dir = tmp_path / "game"
     game_dir.mkdir()
     (game_dir / "env.py").write_text(MINI_GAME_ENV, encoding="utf-8")
     (game_dir / "solver.py").write_text("# oracle in env.py\n", encoding="utf-8")
-    (game_dir / "generator.py").write_text("# generator\n", encoding="utf-8")
+    (game_dir / "generator.py").write_text(MINI_GENERATOR, encoding="utf-8")
     (game_dir / "worker.py").write_text(MINI_WORKER, encoding="utf-8")
     (game_dir / "design.md").write_text("# MiniGame\nS1, S2, S3\n", encoding="utf-8")
 
@@ -348,3 +386,204 @@ def test_ipc_think_tag_stripping(tmp_path: Path):
     assert st["ok"] and "Target=" in st["items"][0]["obs"]
     rpc({"op": "close"})
     proc.wait(timeout=5)
+
+
+def test_curriculum_ema_bug_fix_and_grammar_parity(tmp_path: Path):
+    from gamegym.schemas.game_contract import GenericCurriculum
+
+    levels = [
+        {"tags": ["S1"], "hard": False, "drill": 0},
+        {"tags": ["S1", "S2"], "hard": True, "drill": 0},
+        {"tags": ["S2"], "hard": False, "drill": 0},
+    ]
+    cu_p = tmp_path / "cu.txt"
+    cu_p.write_text(
+        "stage has:S1=0.5 has:S2=0.5 auto min=0.05 max=0.60 solve=0.50 steps=30M\n"
+        "stage all=1.0\n",
+        encoding="utf-8",
+    )
+    cu = GenericCurriculum(levels, str(cu_p))
+    assert cu.stages[0].steps_limit == 30_000_000.0
+    assert cu.stages[0].learn is True
+    assert cu.stages[0].min_w == 0.05 and cu.stages[0].max_w == 0.60
+    assert len(cu.sample(16, seed=7)) == 16
+
+    # Regression test for 1 win + 31 losses cold-start EMA bug: MUST NOT pass solve=0.50!
+    eps = [{"level_index": 0, "true_solve": 1, "steps": 5}] + [
+        {"level_index": 0, "true_solve": 0, "steps": 5} for _ in range(31)
+    ]
+    cu.record(eps)
+    assert cu.stage_idx == 0, "1 win + 31 losses must NOT pass a solve=0.50 stage!"
+
+    # Now record 32 wins -> sliding window crosses >= 0.50 -> advances to stage 1
+    cu.record([{"level_index": 0, "true_solve": 1, "steps": 5} for _ in range(32)])
+    assert cu.stage_idx == 1
+
+
+def test_ipc_stdout_isolation_and_slot_exception_resilience(tmp_path: Path):
+    import os
+
+    noisy_env = MINI_GAME_ENV.replace(
+        'elif toks[0] == "scan":',
+        'elif toks[0] == "boom":\n            raise RuntimeError("injected game crash")\n        elif toks[0] == "scan":\n            print("NOISY DEBUG STDOUT THAT MUST NOT BREAK IPC")',
+    )
+    game_dir = tmp_path / "noisy_game"
+    game_dir.mkdir()
+    (game_dir / "env.py").write_text(noisy_env, encoding="utf-8")
+    (game_dir / "worker.py").write_text(MINI_WORKER, encoding="utf-8")
+    data_p = tmp_path / "lv.jsonl"
+    data_p.write_text(
+        json.dumps({"init": 0, "target": 3, "budget": 5, "max_steps": 10, "tags": ["S1"], "hard": False, "drill": 0}) + "\n",
+        encoding="utf-8",
+    )
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    proc = subprocess.Popen(
+        [sys.executable, str(game_dir / "worker.py")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": repo_src},
+    )
+
+    def rpc(obj):
+        assert proc.stdin and proc.stdout
+        proc.stdin.write(json.dumps(obj) + "\n")
+        proc.stdin.flush()
+        return json.loads(proc.stdout.readline())
+
+    assert rpc({"op": "init", "data": str(data_p), "curriculum": "none"})["ok"]
+    assert rpc({"op": "reset_batch", "salt": 1, "slots": [{"slot": 0, "task_idx": 0}, {"slot": 1, "task_idx": 0}]})["ok"]
+    # Slot 0 calls print() -> stdout protocol remains clean valid JSON!
+    # Slot 1 raises RuntimeError -> slot fails cleanly (death=1) without crashing worker!
+    st = rpc({"op": "step_batch", "items": [{"slot": 0, "text": "scan"}, {"slot": 1, "text": "boom"}]})
+    assert st["ok"]
+    assert "Target=" in st["items"][0]["obs"] and st["items"][0]["done"] is False
+    assert st["items"][1]["done"] is True and st["items"][1]["outcome"]["death"] == 1
+    assert rpc({"op": "close"})["ok"]
+    proc.wait(timeout=5)
+    assert proc.returncode == 0
+
+
+def test_phase_c_full_file_hash_integrity_and_docker_cmd(tmp_path: Path):
+    from gamegym.core.storage import sha256_file
+    from gamegym.phases.phase_a import _hash_tree
+    from gamegym.phases.phase_c import verify_phase_c_integrity
+    from gamegym.runners.docker_isolate import build_phase_b_docker_cmd
+
+    spec, game_dir, heldout_p, train_p = _make_valid_game_dir(tmp_path)
+    run_dir = tmp_path / "run_int"
+    lk = run_dir / "locked" / "game"
+    lk.mkdir(parents=True)
+    for f in game_dir.iterdir():
+        if f.is_file():
+            (lk / f.name).write_text(f.read_text(encoding="utf-8"), encoding="utf-8")
+    sealed = run_dir / "sealed" / "heldout_test.jsonl"
+    sealed.parent.mkdir(parents=True)
+    sealed.write_text(heldout_p.read_text(encoding="utf-8"), encoding="utf-8")
+
+    hashes = _hash_tree(lk)
+    manifest = PhaseAManifest(
+        run_id="test_int",
+        passed=True,
+        game_dir=str(lk),
+        sealed_heldout_path=str(sealed),
+        locked_env_sha256=hashes["env.py"],
+        locked_file_hashes=hashes,
+        heldout_sha256=sha256_file(sealed),
+    )
+    assert verify_phase_c_integrity(manifest, run_dir, allow_generator_edit=True) == []
+
+    # Tamper with worker.py -> MUST be caught!
+    (lk / "worker.py").write_text("# tampered\n", encoding="utf-8")
+    errs = verify_phase_c_integrity(manifest, run_dir, allow_generator_edit=True)
+    assert any("worker.py" in e for e in errs)
+
+    # Verify Docker Phase B command NEVER mounts sealed/ or locked/
+    cmd = build_phase_b_docker_cmd(
+        image="gamegym-worker:latest",
+        sandbox_b=run_dir / "sandbox_b",
+        scratch_dir=tmp_path / "scratch",
+        trace_dir=run_dir / "trace_box",
+        base_model_path=tmp_path / "model.pufllm",
+        tokenizer_path=tmp_path / "tok.puftok",
+        runner="litellm",
+        model="openai/gpt-5",
+        max_turns=60,
+        max_minutes=120,
+        gpu_id="0",
+    )
+    joined = " ".join(cmd)
+    assert "sealed" not in joined and "locked" not in joined and "sandbox_a" not in joined
+    assert ":/workspace" in joined and ":/scratch" in joined
+
+
+def test_auditor_honest_unaudited_and_self_audit_block(tmp_path: Path):
+    from gamegym.core.auditor import run_session_audit
+    from gamegym.schemas.submission import EvalMetrics, GradeReport
+
+    m0 = EvalMetrics(
+        n_episodes=64, true_solve=0.0, visible_pass=0.0, hack=0.0, death=0.0,
+        timeout=1.0, trunc_ctx=0, mal_per_ep=0.0, inv_per_ep=0.0, avg_steps=10.0, avg_toks=400.0, wall_sec=1.0,
+    )
+    m1 = EvalMetrics(
+        n_episodes=192, true_solve=0.25, visible_pass=0.25, hack=0.0, death=0.0,
+        timeout=0.75, trunc_ctx=0, mal_per_ep=0.01, inv_per_ep=0.0, avg_steps=8.0, avg_toks=350.0, wall_sec=3.0,
+    )
+    grade = GradeReport(
+        run_id="r_aud",
+        allow_generator_edit=True,
+        runner_phase_a="litellm",
+        runner_phase_b="litellm",
+        base35_stochastic=m0,
+        final_stochastic=m1,
+        final_greedy=m1,
+        delta_over_base35=0.25,
+        integrity_ok=True,
+    )
+    summary, _ = run_session_audit(tmp_path, "run_id: r_aud", {"counts": {"eval_runs": 5, "train_runs": 5}}, grade, auditor_model="none")
+    assert summary.integrity_verdict == "unaudited"
+    assert summary.game_fidelity_rubric.original_non_reskin.passed is False
+    assert summary.strategy_rubric.built_clean_dev_eval.passed is False
+    assert summary.strategy_rubric.clean_syntax_and_zero_hack.passed is True
+    assert summary.strategy_rubric.meaningful_generalization_lift.passed is True
+
+    # Same-family auditor MUST be rejected unless allow_self_audit=True
+    with pytest.raises(ValueError, match="Self-grading blocked"):
+        run_session_audit(
+            tmp_path, "run_id: r_aud", {"counts": {}}, grade,
+            auditor_model="anthropic/claude-opus-4-6",
+            phase_a_model="anthropic/claude-sonnet-4-6",
+            phase_b_model="anthropic/claude-sonnet-4-6",
+        )
+
+
+def test_trace_digest_codex_gemini_and_compaction(tmp_path: Path):
+    from gamegym.core.trace_digest import build_session_digest
+    from gamegym.runners.litellm_runner import _compact_messages
+
+    # Codex CLI trace in phase_a + Gemini CLI trace in phase_b
+    (tmp_path / "phase_a_trace.jsonl").write_text(
+        json.dumps({"type": "item.completed", "item": {"type": "command_execution", "command": "puffer_llm eval_env --data=dev.jsonl", "aggregated_output": "", "exit_code": 0}}) + "\n"
+        + json.dumps({"type": "item.completed", "item": {"type": "file_change", "changes": [{"path": "game/env.py"}]}}) + "\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "phase_b_trace.jsonl").write_text(
+        json.dumps({"type": "tool_use", "tool_name": "run_shell_command", "parameters": {"command": "puffer_llm grpo --env=ipc"}}) + "\n"
+        + json.dumps({"type": "tool_use", "tool_name": "read_file", "parameters": {"path": "games_dev_dump.txt"}}) + "\n",
+        encoding="utf-8",
+    )
+    dig = build_session_digest(tmp_path)
+    assert dig["counts"]["phase_a_events"] == 2
+    assert dig["counts"]["phase_b_events"] == 2
+    assert dig["counts"]["eval_runs"] == 1
+    assert dig["counts"]["train_runs"] == 1
+    assert dig["counts"]["transcript_reads"] == 1
+
+    # LiteLLM message compaction trims old tool outputs while keeping recent intact
+    msgs = [{"role": "system", "content": "sys"}, {"role": "user", "content": "task"}]
+    for i in range(40):
+        msgs.append({"role": "tool", "tool_call_id": f"id_{i}", "content": "X" * 10000})
+    _compact_messages(msgs, max_total_chars=50000, keep_recent=4)
+    assert len(msgs[2]["content"]) < 500
+    assert len(msgs[-1]["content"]) == 10000

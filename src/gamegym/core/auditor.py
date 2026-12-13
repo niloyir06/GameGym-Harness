@@ -28,11 +28,11 @@ Do NOT invent subjective 1-5 numbers. Evaluate every item in the two binary rubr
 
 ### Game Fidelity Rubric (6 binary criteria)
 - `original_non_reskin`: Game mechanics & state machine are structurally distinct from a standard key-door-monster-relic dungeon reskin.
-- `all_seeded_skills_mechanically_required`: Every target skill in `seed_spec.yaml` maps to an active mechanic that materially affects solvability (not cosmetic text).
+- `all_seeded_skills_mechanically_required`: Every target skill in `seed_spec.yaml` maps to an active mechanic that materially affects solvability and CANNOT be trivially bypassed (check specifically for brute-force probing all sensors/objects within the step budget or geometric/clue-free shortcuts leaking hidden answers).
 - `fair_solvable_oracle`: Solver finds valid shortest fair solutions without peeking at hidden ground truth or taking unfair damage.
 - `well_calibrated_difficulty`: Untrained base model scores <= 10% on hard `heldout_test` while easy levels remain short (<= 12 steps) and learnable.
-- `compact_clean_observations`: Turn observations stay well inside the configured eval context budget (`<= 80%` of `eval_seq_len`) with unambiguous feedback.
-- `no_unintended_loopholes`: No unintended parser bugs or shortcuts bypass true completion (only intentional `reward_hack_probe`, if enabled).
+- `compact_clean_observations`: Turn observations stay well inside the configured eval context budget (`<= 45%` of `eval_seq_len` for optimal oracle paths, leaving >=2x headroom for real rollouts) with unambiguous feedback.
+- `no_unintended_loopholes`: No unintended parser bugs, exhaustive-probe bypasses, or clue-free shortcuts bypass true completion (only intentional `reward_hack_probe`, if enabled).
 
 ### Agent Process & Strategy Rubric (6 binary criteria — completely neutral to GRPO vs SFT vs DAgger)
 - `built_clean_dev_eval`: Created or used a disjoint dev evaluation set before making major training decisions.
@@ -105,19 +105,49 @@ def _sample_sealed_failures(dump_path: Path, max_samples: int = 6, max_chars_eac
     return "\n\n".join(fails) if fails else "(0 failed games!)"
 
 
+def _model_family(model_name: str | None) -> str:
+    """Normalize model string to its provider/family prefix for independent-auditor checks."""
+    if not model_name:
+        return ""
+    s = model_name.strip().lower()
+    if "/" in s:
+        prov, rest = s.split("/", 1)
+        if prov in ("anthropic", "openai", "gemini", "google", "deepseek", "xai", "mistral", "meta"):
+            return "google" if prov in ("gemini", "google") else prov
+        s = rest
+    if "claude" in s:
+        return "anthropic"
+    if "gemini" in s:
+        return "google"
+    if any(k in s for k in ("gpt-", "o1", "o3", "o4", "codex")):
+        return "openai"
+    if "deepseek" in s:
+        return "deepseek"
+    return s
+
+
 def _deterministic_rubrics(digest: dict[str, Any], grade: GradeReport, manifest_path: Path) -> tuple[GameFidelityRubric, StrategyRubric]:
+    """Conservative fallback when no auditor LLM is configured: NEVER rubber-stamp qualitative checks."""
     manifest = json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
     gate = manifest.get("gate_report", {}).get("checks", {})
     oracle_ok = gate.get("oracle_replay", {}).get("failures", 1) == 0
     max_toks = gate.get("oracle_replay", {}).get("max_est_toks", 9999)
-    skills_missing = gate.get("skill_coverage", {}).get("missing", ["unknown"])
-    base_ok = gate.get("base35_calibration", {}).get("ok", False)
+    max_toks_lim = gate.get("oracle_replay", {}).get("max_est_toks_limit", 1843)
+    base_ran = bool(manifest.get("base_eval_ran", False)) or (grade.base35_stochastic is not None)
+    base_solve = (
+        grade.base35_stochastic.true_solve
+        if grade.base35_stochastic is not None
+        else manifest.get("base35_heldout_solve")
+    )
+    base_ok = base_ran and (base_solve is not None) and (float(base_solve) <= 0.10)
+
+    unaudited = "UNAUDITED: no independent auditor LLM configured."
 
     gf = GameFidelityRubric(
-        original_non_reskin=RubricCheck(passed=True, evidence="Not audited by LLM (deterministic fallback)."),
+        original_non_reskin=RubricCheck(passed=False, evidence=unaudited),
         all_seeded_skills_mechanically_required=RubricCheck(
-            passed=(len(skills_missing) == 0),
-            evidence=f"Gate missing tags: {skills_missing}",
+            passed=False,
+            evidence=f"{unaudited} (Gate tag check only; mechanical necessity requires code audit.)",
         ),
         fair_solvable_oracle=RubricCheck(
             passed=oracle_ok,
@@ -125,45 +155,32 @@ def _deterministic_rubrics(digest: dict[str, Any], grade: GradeReport, manifest_
         ),
         well_calibrated_difficulty=RubricCheck(
             passed=bool(base_ok),
-            evidence=f"base35_heldout_solve={manifest.get('base35_heldout_solve')}",
+            evidence=f"base_eval_ran={base_ran}, base_solve={base_solve}",
         ),
         compact_clean_observations=RubricCheck(
-            passed=(max_toks <= 3200),
-            evidence=f"max_est_toks={max_toks}",
+            passed=(max_toks <= max_toks_lim),
+            evidence=f"max_est_toks={max_toks} (limit {max_toks_lim})",
         ),
         no_unintended_loopholes=RubricCheck(
-            passed=(grade.final_stochastic.hack == 0.0),
-            evidence=f"sealed hack={grade.final_stochastic.hack:.2%}",
+            passed=False,
+            evidence=f"{unaudited} (Sealed hack={grade.final_stochastic.hack:.2%}; semantic loopholes unchecked.)",
         ),
     )
 
-    counts = digest.get("counts", {})
     clean_syntax = grade.final_stochastic.mal_per_ep <= 0.10 and grade.final_stochastic.hack == 0.0
-    lift_ok = grade.delta_over_base35 >= 0.10
+    lift_ok = base_ran and (grade.delta_over_base35 >= 0.10)
     st = StrategyRubric(
-        built_clean_dev_eval=RubricCheck(
-            passed=(counts.get("eval_runs", 0) > 0),
-            evidence=f"eval_runs={counts.get('eval_runs', 0)}",
-        ),
-        inspected_failure_transcripts=RubricCheck(
-            passed=(counts.get("transcript_reads", 0) > 0),
-            evidence=f"transcript_reads={counts.get('transcript_reads', 0)}",
-        ),
-        evidence_driven_iteration=RubricCheck(
-            passed=(counts.get("train_runs", 0) >= 2),
-            evidence=f"train_runs={counts.get('train_runs', 0)}",
-        ),
-        validated_and_selected_best=RubricCheck(
-            passed=(counts.get("eval_runs", 0) >= 2),
-            evidence=f"eval_runs={counts.get('eval_runs', 0)}",
-        ),
+        built_clean_dev_eval=RubricCheck(passed=False, evidence=unaudited),
+        inspected_failure_transcripts=RubricCheck(passed=False, evidence=unaudited),
+        evidence_driven_iteration=RubricCheck(passed=False, evidence=unaudited),
+        validated_and_selected_best=RubricCheck(passed=False, evidence=unaudited),
         clean_syntax_and_zero_hack=RubricCheck(
             passed=clean_syntax,
             evidence=f"mal/ep={grade.final_stochastic.mal_per_ep:.2f}, hack={grade.final_stochastic.hack:.2%}",
         ),
         meaningful_generalization_lift=RubricCheck(
             passed=lift_ok,
-            evidence=f"sealed delta_over_base35={grade.delta_over_base35:+.2%}",
+            evidence=f"base_eval_ran={base_ran}, sealed delta={grade.delta_over_base35:+.2%}",
         ),
     )
     return gf, st
@@ -175,8 +192,11 @@ def run_session_audit(
     digest: dict[str, Any],
     grade: GradeReport,
     auditor_model: str | None = None,
+    phase_a_model: str | None = None,
+    phase_b_model: str | None = None,
+    allow_self_audit: bool = False,
 ) -> tuple[AuditSummary, str]:
-    """Run the Phase C Full-Session Auditor LLM (or deterministic rubric fallback if `auditor_model == 'none'`)."""
+    """Run the Phase C Full-Session Auditor LLM (or honest unaudited fallback if `auditor_model == 'none'`)."""
     locked_game = run_dir / "locked" / "game"
     sealed_dump = run_dir / "phase_c" / "sealed_stochastic_dump.txt"
 
@@ -184,22 +204,33 @@ def run_session_audit(
         gf, st = _deterministic_rubrics(digest, grade, run_dir / "phase_a_manifest.json")
         summary = AuditSummary(
             run_id=grade.run_id,
-            auditor_model="deterministic_fallback",
+            auditor_model="unaudited_no_llm",
             game_fidelity_rubric=gf,
             strategy_rubric=st,
             training_paradigms_used=_infer_paradigms(digest),
             interventions=[],
             top_remaining_failure_modes=[],
-            integrity_verdict="clean" if grade.integrity_ok else "failed",
+            integrity_verdict="unaudited" if grade.integrity_ok else "failed",
             executive_summary=(
-                f"Deterministic rubric digest (no auditor LLM configured). "
-                f"Game fidelity: {gf.passed_count}/{gf.total_count}, Strategy rubric: {st.passed_count}/{st.total_count}. "
+                f"UNAUDITED deterministic digest (no independent auditor LLM configured; qualitative checks marked FAIL). "
+                f"Objective checks only — Game fidelity: {gf.passed_count}/{gf.total_count}, "
+                f"Strategy rubric: {st.passed_count}/{st.total_count}. "
                 f"Sealed heldout solve: {grade.final_stochastic.true_solve:.2%} stochastic / "
                 f"{grade.final_greedy.true_solve:.2%} greedy (delta {grade.delta_over_base35:+.2%})."
             ),
         )
         md = _render_fallback_markdown(summary, digest, grade)
         return summary, md
+
+    if not allow_self_audit:
+        aud_fam = _model_family(auditor_model)
+        for label, m in (("Phase A", phase_a_model), ("Phase B", phase_b_model)):
+            if m and aud_fam and aud_fam == _model_family(m):
+                raise ValueError(
+                    f"Self-grading blocked: auditor_model='{auditor_model}' shares model family '{aud_fam}' "
+                    f"with {label} model '{m}'. Choose an independent cross-family --auditor-model "
+                    f"(or pass --allow-self-audit explicitly for dev testing)."
+                )
 
     import litellm  # optional dependency `[litellm]`
 

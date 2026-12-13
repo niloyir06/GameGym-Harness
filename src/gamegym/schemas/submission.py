@@ -58,7 +58,10 @@ class PhaseAManifest(BaseModel):
     skill_tags: list[str] = Field(default_factory=list)
     gate_report: dict[str, Any] = Field(default_factory=dict)
     base35_heldout_solve: float = 0.0
+    base_eval_ran: bool = False
+    sealed_seed_generated_by_harness: bool = False
     locked_env_sha256: str = ""
+    locked_file_hashes: dict[str, str] = Field(default_factory=dict)
     heldout_sha256: str = ""
     completed_at: str = Field(default_factory=utc_now_iso)
 
@@ -188,7 +191,7 @@ class AuditSummary(BaseModel):
     training_paradigms_used: list[str] = Field(default_factory=list)
     interventions: list[SelfInterventionRecord] = Field(default_factory=list)
     top_remaining_failure_modes: list[str] = Field(default_factory=list)
-    integrity_verdict: Literal["clean", "suspicious", "failed"] = "clean"
+    integrity_verdict: Literal["clean", "suspicious", "failed", "unaudited"] = "clean"
     executive_summary: str = ""
     audited_at: str = Field(default_factory=utc_now_iso)
 

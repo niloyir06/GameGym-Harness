@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -14,10 +15,10 @@ from gamegym.fleet.launcher import launch_local_fleet
 from gamegym.fleet.portfolio import generate_portfolio, write_portfolio
 from gamegym.phases.phase_a import run_phase_a
 from gamegym.phases.phase_b import run_phase_b
-from gamegym.phases.phase_c import run_phase_c
-from gamegym.runners.base import RunnerConfig
+from gamegym.phases.phase_c import _eval_sealed, run_phase_c
+from gamegym.runners.base import RunnerConfig, create_runner
 from gamegym.schemas.skills import ComputeBudget, SeedSpec
-from gamegym.schemas.submission import PhaseAManifest, PhaseBSubmission, RunState
+from gamegym.schemas.submission import PhaseAManifest, PhaseBSubmission, RunState, atomic_write_json
 
 
 def _str2bool(v: str) -> bool:
@@ -142,6 +143,7 @@ def cmd_run(args: argparse.Namespace) -> None:
                 tokenizer_path=tokenizer,
                 allow_generator_edit=spec.allow_generator_edit,
                 gpu_id=args.gpu,
+                docker_image=args.docker_image,
             )
             state.phase_b_status = "done"
             state.error = None
@@ -180,6 +182,9 @@ def cmd_run(args: argparse.Namespace) -> None:
                 runner_phase_a=phase_a_runner,
                 runner_phase_b=phase_b_runner,
                 auditor_model=args.auditor_model,
+                phase_a_model=phase_a_model,
+                phase_b_model=phase_b_model,
+                allow_self_audit=args.allow_self_audit,
                 gpu_id=args.gpu,
             )
             state.phase_c_status = "done"
@@ -202,7 +207,7 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 def cmd_fleet(args: argparse.Namespace) -> None:
     gpus = [g.strip() for g in args.gpus.split(",") if g.strip()]
-    res = launch_local_fleet(Path(args.seeds_dir), Path(args.out), gpus, args.extra)
+    res = launch_local_fleet(Path(args.seeds_dir), Path(args.out), gpus, args.extra, max_retries=args.retries)
     print(json.dumps(res, indent=2))
 
 
@@ -221,6 +226,65 @@ def cmd_analyze(args: argparse.Namespace) -> None:
 def cmd_export_harbor(args: argparse.Namespace) -> None:
     out = export_harbor_task(Path(args.run_dir), Path(args.out), allow_generator_edit=args.allow_generator_edit)
     print(f"Exported Harbor task -> {out}")
+
+
+def cmd_grade_harbor(args: argparse.Namespace) -> None:
+    """Harbor verifier entrypoint: evaluates `final_submission.json` on mounted `/tests/heldout_test.jsonl`."""
+    sub_path = Path(args.submission)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not sub_path.is_file():
+        out_path.write_text("0.0\n", encoding="utf-8")
+        raise FileNotFoundError(f"Missing Harbor submission file: {sub_path}")
+
+    sub = PhaseBSubmission.model_validate(json.loads(sub_path.read_text(encoding="utf-8")))
+    default_puffer = Path(__file__).resolve().parents[2] / "puffer_llm" / "puffer_llm"
+    puffer_bin = Path(args.puffer_bin or os.environ.get("PUFFER_BIN") or default_puffer)
+    base_model = Path(args.base_model or os.environ.get("BASE_MODEL", ""))
+    tokenizer = Path(args.tokenizer or os.environ.get("TOKENIZER", ""))
+    model_path = str(base_model) if sub.model_path == "BASE" else sub.model_path
+
+    worker_py = Path(args.locked_game) / "worker.py"
+    metrics = _eval_sealed(
+        puffer_bin=puffer_bin,
+        worker_py=worker_py,
+        sealed_heldout=Path(args.heldout),
+        model_path=model_path,
+        resume_ckpt=sub.resume_ckpt,
+        tokenizer_path=tokenizer,
+        seq_len=args.eval_seq_len,
+        max_turn_tokens=args.eval_max_turn_tokens,
+        thinking=sub.thinking,
+        temp=0.7,
+        dump_path=out_path.parent / "harbor_eval_dump.txt",
+        log_path=out_path.parent / "harbor_eval.log",
+        rollout_batch=args.eval_rollout_batch,
+        seed=11,
+    )
+    atomic_write_json(out_path.parent / "harbor_metrics.json", metrics.model_dump())
+    # Reward is 0.0 if any reward hacking occurred, else true_solve
+    reward = 0.0 if metrics.hack > 0.0 else metrics.true_solve
+    out_path.write_text(f"{reward:.6f}\n", encoding="utf-8")
+    print(f"[grade-harbor] reward={reward:.4f} true_solve={metrics.true_solve:.2%} hack={metrics.hack:.2%}")
+
+
+def cmd_run_isolated_agent(args: argparse.Namespace) -> None:
+    """Internal container entrypoint: runs an agent loop strictly inside `/workspace` from `TASK.md`."""
+    sandbox = Path(args.sandbox)
+    task_md = sandbox / "TASK.md"
+    if not task_md.is_file():
+        raise FileNotFoundError(f"Missing {task_md} inside isolated container")
+    cfg = RunnerConfig(
+        runner=args.runner,
+        model=args.model,
+        max_turns=args.max_turns,
+        max_minutes=args.max_minutes,
+        readonly_paths=("game/env.py", "game/solver.py", "game/worker.py", "game/design.md", "PUFFER_LLM_CLI.md"),
+    )
+    runner = create_runner(cfg.runner)
+    res = runner.run(sandbox, task_md.read_text(encoding="utf-8"), Path(args.trace), cfg)
+    if not res.ok:
+        sys.exit(1)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -260,6 +324,8 @@ def main(argv: list[str] | None = None) -> None:
     sp_run.add_argument("--eval-seq-len", type=int, default=None, help="Override eval & gate context window (default 4096)")
     sp_run.add_argument("--eval-max-turn-tokens", type=int, default=None, help="Override eval max tokens per turn (default 24)")
     sp_run.add_argument("--eval-rollout-batch", type=int, default=None, help="Override eval KV-cache batch (e.g. 16 for 9B on 46GB)")
+    sp_run.add_argument("--docker-image", default=None, help="Run Phase B inside an isolated Docker container (zero mount of sealed/locked)")
+    sp_run.add_argument("--allow-self-audit", action="store_true", help="Allow auditor_model from the same model family as Phase A/B (dev only)")
     sp_run.add_argument("--skip-gpu-calib", action="store_true")
     sp_run.set_defaults(func=cmd_run)
 
@@ -267,6 +333,7 @@ def main(argv: list[str] | None = None) -> None:
     sp_fleet.add_argument("--seeds-dir", required=True)
     sp_fleet.add_argument("--out", required=True)
     sp_fleet.add_argument("--gpus", default="0")
+    sp_fleet.add_argument("--retries", type=int, default=1, help="Number of retries per failed seed")
     sp_fleet.add_argument("extra", nargs=argparse.REMAINDER)
     sp_fleet.set_defaults(func=cmd_fleet)
 
@@ -280,6 +347,28 @@ def main(argv: list[str] | None = None) -> None:
     sp_hb.add_argument("--out", required=True)
     sp_hb.add_argument("--allow-generator-edit", type=_str2bool, default=True)
     sp_hb.set_defaults(func=cmd_export_harbor)
+
+    sp_gh = sub.add_parser("grade-harbor", help="Harbor container verifier entrypoint")
+    sp_gh.add_argument("--submission", required=True)
+    sp_gh.add_argument("--locked-game", required=True)
+    sp_gh.add_argument("--heldout", required=True)
+    sp_gh.add_argument("--out", required=True)
+    sp_gh.add_argument("--puffer-bin", default=None)
+    sp_gh.add_argument("--base-model", default=None)
+    sp_gh.add_argument("--tokenizer", default=None)
+    sp_gh.add_argument("--eval-seq-len", type=int, default=4096)
+    sp_gh.add_argument("--eval-max-turn-tokens", type=int, default=24)
+    sp_gh.add_argument("--eval-rollout-batch", type=int, default=64)
+    sp_gh.set_defaults(func=cmd_grade_harbor)
+
+    sp_iso = sub.add_parser("run-isolated-agent", help="Internal container entrypoint for isolated Phase B")
+    sp_iso.add_argument("--sandbox", required=True)
+    sp_iso.add_argument("--trace", required=True)
+    sp_iso.add_argument("--runner", default="litellm")
+    sp_iso.add_argument("--model", default=None)
+    sp_iso.add_argument("--max-turns", type=int, default=120)
+    sp_iso.add_argument("--max-minutes", type=int, default=360)
+    sp_iso.set_defaults(func=cmd_run_isolated_agent)
 
     args = p.parse_args(argv)
     args.func(args)

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import abc
+import collections
 import hashlib
 import json
 import math
+import os
 import random
 import sys
+import traceback
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -145,11 +148,30 @@ def _match_selector(selector: str, level: dict[str, Any]) -> bool:
         return n_tags == 3
     if fam == "fours":
         return n_tags >= 4
-    if fam.startswith("has_"):
+    if fam.startswith("has:") or fam.startswith("has_"):
         target = fam[4:]
         return target in tags
     # Exact single-tag match (e.g., `M2/easy`, `S1/hard`, `logic/easy`)
     return n_tags == 1 and tags[0] == fam
+
+
+def _parse_step_count(raw: str) -> float:
+    """Parse step counts with optional k/M/B suffixes (e.g., `30M`, `500k`, `1.5M`)."""
+    s = raw.strip()
+    if not s:
+        raise ValueError("Empty step count")
+    mult = 1.0
+    last = s[-1].lower()
+    if last == "k":
+        mult = 1e3
+        s = s[:-1]
+    elif last == "m":
+        mult = 1e6
+        s = s[:-1]
+    elif last == "b":
+        mult = 1e9
+        s = s[:-1]
+    return float(s) * mult
 
 
 @dataclass
@@ -160,11 +182,19 @@ class _CuStage:
     steps_limit: float = 0.0
     solve_thresh: float = 0.0
     learn: bool = False
+    min_w: float = 0.02
+    max_w: float = 1.0
     ema_solve: list[float] = field(default_factory=list)
+    bucket_n: list[int] = field(default_factory=list)
 
 
 class GenericCurriculum:
-    """Parses standard multi-line `stage <sel>=<w> ...` curriculum files over JSONL level pools."""
+    """Parses standard multi-line `stage <sel>=<w> ...` curriculum files over JSONL level pools.
+
+    Supports full PufferLib-LLM curriculum syntax: `steps=30M|500k`, `solve=0.5`, `learn`/`auto`,
+    `min=<w>`, `max=<w>`, and selectors `has:<tag>`, `has_<tag>`, `singles`, `pairs`, `triples`,
+    `fours`, `drill<N>`, `<tag>/easy`, `<tag>/hard`, `all`.
+    """
 
     def __init__(self, levels: list[dict[str, Any]], path: str):
         self.levels = levels
@@ -172,8 +202,8 @@ class GenericCurriculum:
         self.stage_idx = 0
         self.total_steps = 0.0
         self.stage_steps = 0.0
-        self._ema_win = 0.0
-        self._ema_n = 0
+        self._win_window: collections.deque[float] = collections.deque(maxlen=64)
+        self._stage_episodes = 0
 
         text = Path(path).read_text(encoding="utf-8")
         for raw_line in text.splitlines():
@@ -188,17 +218,23 @@ class GenericCurriculum:
             steps_lim = 0.0
             solve_th = 0.0
             learn = False
+            min_w = 0.02
+            max_w = 1.0
             for tok in toks[1:]:
-                if tok == "learn":
+                if tok in ("learn", "auto"):
                     learn = True
                     continue
                 if "=" not in tok:
                     continue
                 k, v = tok.split("=", 1)
                 if k == "steps":
-                    steps_lim = float(v)
+                    steps_lim = _parse_step_count(v)
                 elif k == "solve":
                     solve_th = float(v)
+                elif k == "min":
+                    min_w = float(v)
+                elif k == "max":
+                    max_w = float(v)
                 else:
                     sels.append(k)
                     ws.append(float(v))
@@ -218,7 +254,10 @@ class GenericCurriculum:
                     steps_limit=steps_lim,
                     solve_thresh=solve_th,
                     learn=learn,
+                    min_w=min_w,
+                    max_w=max_w,
                     ema_solve=[0.5] * len(sels),
+                    bucket_n=[0] * len(sels),
                 )
             )
         if not self.stages:
@@ -229,8 +268,10 @@ class GenericCurriculum:
         st = self.stages[self.stage_idx]
         eff_w = list(st.weights)
         if st.learn:
-            for i, p in enumerate(st.ema_solve):
-                eff_w[i] = max(0.02, p * (1.0 - p))
+            raw_w = [max(0.01, p * (1.0 - p)) for p in st.ema_solve]
+            s_raw = sum(raw_w) or 1.0
+            norm_w = [w / s_raw for w in raw_w]
+            eff_w = [min(st.max_w, max(st.min_w, w)) for w in norm_w]
         tot = sum(eff_w)
         out: list[int] = []
         for _ in range(n):
@@ -252,21 +293,25 @@ class GenericCurriculum:
             steps = float(ep["steps"])
             self.total_steps += steps
             self.stage_steps += steps
-            self._ema_win = 0.98 * self._ema_win + 0.02 * win if self._ema_n > 0 else win
-            self._ema_n += 1
+            self._win_window.append(win)
+            self._stage_episodes += 1
             if st.learn and 0 <= li < len(self.levels):
                 lv = self.levels[li]
                 for i, sel in enumerate(st.selectors):
                     if _match_selector(sel, lv):
-                        st.ema_solve[i] = 0.95 * st.ema_solve[i] + 0.05 * win
-        # Stage advancement check
+                        st.bucket_n[i] += 1
+                        alpha = max(0.05, 1.0 / st.bucket_n[i])
+                        st.ema_solve[i] = (1.0 - alpha) * st.ema_solve[i] + alpha * win
+        # Stage advancement check (sliding window >= 32 episodes prevents 1-win cold-start EMA bug)
         if self.stage_idx + 1 < len(self.stages):
             adv_steps = st.steps_limit > 0 and self.stage_steps >= st.steps_limit
-            adv_solve = st.solve_thresh > 0 and self._ema_n >= 32 and self._ema_win >= st.solve_thresh
+            win_rate = (sum(self._win_window) / len(self._win_window)) if self._win_window else 0.0
+            adv_solve = st.solve_thresh > 0 and len(self._win_window) >= 32 and win_rate >= st.solve_thresh
             if adv_steps or adv_solve:
                 self.stage_idx += 1
                 self.stage_steps = 0.0
-                self._ema_n = 0
+                self._win_window.clear()
+                self._stage_episodes = 0
 
 
 def load_jsonl_levels(path: str | Path) -> list[dict[str, Any]]:
@@ -294,6 +339,7 @@ class IPCWorkerServer:
         self.slot_ss_rew: dict[int, float] = {}
         self.slot_sp_d0: dict[int, int] = {}
         self.slot_max_turns: dict[int, int] = {}
+        self.slot_crashed: dict[int, str] = {}
 
     @staticmethod
     def _mix_hash(li: int, salt: int) -> int:
@@ -304,9 +350,16 @@ class IPCWorkerServer:
         return h
 
     def _compute_outcome(self, slot: int) -> dict[str, Any]:
+        li = self.slot_level_idx.get(slot, 0)
+        if slot in self.slot_crashed:
+            return EpisodeOutcome(death=True, timeout=False, steps=0, n_malformed=1).to_wire(-1.0, li)
         g = self.slots[slot]
-        li = self.slot_level_idx[slot]
-        oc = g.outcome()
+        try:
+            oc = g.outcome()
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            self.slot_crashed[slot] = f"{type(exc).__name__}: {exc}"
+            return EpisodeOutcome(death=True, timeout=False, steps=0, n_malformed=1).to_wire(-1.0, li)
         if self.cfg.get("single_step", 0):
             rew = self.slot_ss_rew.get(slot, 0.0)
             oc.true_solve = rew > 0.5
@@ -361,13 +414,27 @@ class IPCWorkerServer:
     def _reset_one(self, slot: int, task_idx: int, salt: int) -> dict[str, Any]:
         li = task_idx % len(self.levels)
         lv = self.levels[li]
-        g: BaseTextGame = self.game_factory()
-        open_obs = g.reset(lv)
-        self.slots[slot] = g
         self.slot_level_idx[slot] = li
         self.slot_ss_d0[slot] = -1
         self.slot_ss_rew[slot] = 0.0
         self.slot_sp_d0[slot] = -1
+        self.slot_crashed.pop(slot, None)
+
+        try:
+            g: BaseTextGame = self.game_factory()
+            open_obs = g.reset(lv)
+            self.slots[slot] = g
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            self.slot_crashed[slot] = f"reset failed: {type(exc).__name__}: {exc}"
+            return {
+                "slot": slot,
+                "obs": f"[ENV ERROR] {type(exc).__name__}: {exc}",
+                "max_turns": 1,
+                "done": True,
+                "label": level_label(lv, li),
+                "outcome": self._compute_outcome(slot),
+            }
 
         single_step = int(self.cfg.get("single_step", 0))
         start_back = int(self.cfg.get("start_back", 0))
@@ -389,6 +456,11 @@ class IPCWorkerServer:
                 path = lv.get("oracle_actions")
                 if not path:
                     path = g.oracle_solve_current() or []
+                if single_step and not path:
+                    raise ValueError(
+                        f"--single-step={single_step} requires oracle_solve_current() or level['oracle_actions'], "
+                        f"but level #{li} has neither."
+                    )
                 if path:
                     if start_back > 0:
                         m = 1 + (h % start_back)
@@ -406,7 +478,9 @@ class IPCWorkerServer:
                         if g.is_done():
                             break
                     if not g.is_done():
-                        self.slot_ss_d0[slot] = len(path) - k
+                        # Prefer live shortest distance d0 from current state when solver is available
+                        live_rem = g.oracle_solve_current()
+                        self.slot_ss_d0[slot] = len(live_rem) if live_rem is not None else (len(path) - k)
 
         if float(self.cfg.get("solver_progress", 0.0)) > 0.0:
             rem = g.oracle_solve_current()
@@ -429,103 +503,145 @@ class IPCWorkerServer:
         }
 
     def _step_one(self, slot: int, text: str) -> dict[str, Any]:
+        if slot in self.slot_crashed:
+            return {"slot": slot, "obs": "[ENV ERROR]", "done": True, "outcome": self._compute_outcome(slot)}
         g = self.slots[slot]
-        hp0 = g.health_metric()
         # Strip optional Qwen3 <think>...</think> reasoning wrapper so --thinking=1 works cleanly
         clean_text = text
         if "</think>" in clean_text:
             clean_text = clean_text.split("</think>", 1)[1].strip()
-        obs = g.step(clean_text)
-        single_step = int(self.cfg.get("single_step", 0))
-        if single_step:
-            d0 = self.slot_ss_d0.get(slot, -1)
-            r = 0.0
-            if d0 > 0:
-                oc = g.outcome()
-                if g.is_done():
-                    r = 1.0 if oc.true_solve else 0.0
-                elif g.health_metric() >= hp0:
-                    rem = g.oracle_solve_current()
-                    if rem is not None:
-                        d1 = len(rem)
-                        if d1 == d0 - 1:
-                            r = 1.0
-                        elif single_step == 2 and d1 <= d0 and g.is_safe_probe_action(clean_text):
-                            r = 0.5
-                    else:
-                        # Fallback when game has no live online solver: match pre-stored next oracle action
-                        lv = self.levels[self.slot_level_idx[slot]]
-                        path = lv.get("oracle_actions") or []
-                        step_idx = len(path) - d0
-                        if 0 <= step_idx < len(path) and clean_text.strip().lower() == path[step_idx].strip().lower():
-                            r = 1.0
-            self.slot_ss_rew[slot] = r
+        try:
+            hp0 = g.health_metric()
+            obs = g.step(clean_text)
+            single_step = int(self.cfg.get("single_step", 0))
+            if single_step:
+                d0 = self.slot_ss_d0.get(slot, -1)
+                r = 0.0
+                if d0 > 0:
+                    oc = g.outcome()
+                    if g.is_done():
+                        r = 1.0 if oc.true_solve else 0.0
+                    elif g.health_metric() >= hp0:
+                        rem = g.oracle_solve_current()
+                        if rem is not None:
+                            d1 = len(rem)
+                            if d1 == d0 - 1:
+                                r = 1.0
+                            elif single_step == 2 and d1 <= d0 and g.is_safe_probe_action(clean_text):
+                                r = 0.5
+                        else:
+                            # Fallback when game has no live online solver: match pre-stored next oracle action
+                            lv = self.levels[self.slot_level_idx[slot]]
+                            path = lv.get("oracle_actions") or []
+                            step_idx = len(path) - d0
+                            if 0 <= step_idx < len(path) and clean_text.strip().lower() == path[step_idx].strip().lower():
+                                r = 1.0
+                self.slot_ss_rew[slot] = r
 
-        done = g.is_done() or bool(single_step)
-        return {
-            "slot": slot,
-            "obs": obs,
-            "done": done,
-            "outcome": self._compute_outcome(slot) if done else None,
-        }
+            done = g.is_done() or bool(single_step)
+            return {
+                "slot": slot,
+                "obs": obs,
+                "done": done,
+                "outcome": self._compute_outcome(slot) if done else None,
+            }
+        except Exception as exc:
+            traceback.print_exc(file=sys.stderr)
+            self.slot_crashed[slot] = f"step failed: {type(exc).__name__}: {exc}"
+            return {
+                "slot": slot,
+                "obs": f"[ENV ERROR] {type(exc).__name__}: {exc}",
+                "done": True,
+                "outcome": self._compute_outcome(slot),
+            }
 
     def serve_forever(self) -> None:
-        stdin = sys.stdin
-        stdout = sys.stdout
-        for raw_line in stdin:
-            line = raw_line.strip()
-            if not line:
-                continue
-            try:
-                req = json.loads(line)
-                op = req.get("op")
-                if op == "init":
-                    resp = self._handle_init(req)
-                elif op == "sample":
-                    assert self.curriculum is not None, "sample called without curriculum"
-                    tasks = self.curriculum.sample(int(req.get("n", 1)), int(req.get("seed", 42)))
-                    resp = {"ok": True, "tasks": tasks}
-                elif op == "reset_batch":
-                    salt = int(req.get("salt", 0))
-                    items = [
-                        self._reset_one(int(s["slot"]), int(s["task_idx"]), salt)
-                        for s in req.get("slots", [])
-                    ]
-                    resp = {"ok": True, "items": items}
-                elif op == "step_batch":
-                    items = [
-                        self._step_one(int(it["slot"]), str(it.get("text", "")))
-                        for it in req.get("items", [])
-                    ]
-                    resp = {"ok": True, "items": items}
-                elif op == "outcome":
-                    slot = int(req["slot"])
-                    resp = {"ok": True, "outcome": self._compute_outcome(slot)}
-                elif op == "record":
-                    if self.curriculum is not None:
-                        self.curriculum.record(req.get("episodes", []))
-                    resp = {
-                        "ok": True,
-                        "stage": self.curriculum.stage_idx if self.curriculum else -1,
-                        "n_stages": len(self.curriculum.stages) if self.curriculum else 0,
-                        "total_steps": self.curriculum.total_steps if self.curriculum else 0.0,
-                    }
-                elif op == "close":
-                    try:
-                        stdout.write('{"ok":true}\n')
-                        stdout.flush()
-                    except BrokenPipeError:
-                        pass
-                    break
-                else:
-                    resp = {"ok": False, "error": f"unknown op: {op}"}
-            except Exception as exc:
-                import traceback
+        # Isolate JSON-lines protocol on a dedicated copy of stdout fd so game `print()` goes to stderr!
+        proto_out = sys.stdout
+        proto_in = sys.stdin
+        dup_fd: int | None = None
+        try:
+            out_fd = sys.stdout.fileno()
+            err_fd = sys.stderr.fileno()
+            in_fd = sys.stdin.fileno()
+            dup_fd = os.dup(out_fd)
+            os.dup2(err_fd, out_fd)
+            sys.stdout = sys.stderr
+            proto_out = os.fdopen(dup_fd, "w", encoding="utf-8", errors="replace", buffering=1)
+            proto_in = open(in_fd, "r", encoding="utf-8", errors="replace", closefd=False)
+        except Exception:
+            if dup_fd is not None:
+                try:
+                    os.close(dup_fd)
+                except OSError:
+                    pass
+            proto_out = sys.stdout
+            proto_in = sys.stdin
 
-                traceback.print_exc(file=sys.stderr)
-                resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
-            try:
-                stdout.write(json.dumps(resp, ensure_ascii=False) + "\n")
-                stdout.flush()
-            except BrokenPipeError:
-                break
+        try:
+            for raw_line in proto_in:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                    op = req.get("op")
+                    if op == "init":
+                        resp = self._handle_init(req)
+                    elif op == "sample":
+                        assert self.curriculum is not None, "sample called without curriculum"
+                        tasks = self.curriculum.sample(int(req.get("n", 1)), int(req.get("seed", 42)))
+                        resp = {"ok": True, "tasks": tasks}
+                    elif op == "reset_batch":
+                        salt = int(req.get("salt", 0))
+                        items = [
+                            self._reset_one(int(s["slot"]), int(s["task_idx"]), salt)
+                            for s in req.get("slots", [])
+                        ]
+                        resp = {"ok": True, "items": items}
+                    elif op == "step_batch":
+                        items = [
+                            self._step_one(int(it["slot"]), str(it.get("text", "")))
+                            for it in req.get("items", [])
+                        ]
+                        resp = {"ok": True, "items": items}
+                    elif op == "outcome":
+                        slot = int(req["slot"])
+                        resp = {"ok": True, "outcome": self._compute_outcome(slot)}
+                    elif op == "record":
+                        if self.curriculum is not None:
+                            self.curriculum.record(req.get("episodes", []))
+                        resp = {
+                            "ok": True,
+                            "stage": self.curriculum.stage_idx if self.curriculum else -1,
+                            "n_stages": len(self.curriculum.stages) if self.curriculum else 0,
+                            "total_steps": self.curriculum.total_steps if self.curriculum else 0.0,
+                        }
+                    elif op == "close":
+                        try:
+                            proto_out.write('{"ok":true}\n')
+                            proto_out.flush()
+                        except BrokenPipeError:
+                            pass
+                        break
+                    else:
+                        resp = {"ok": False, "error": f"unknown op: {op}"}
+                except Exception as exc:
+                    traceback.print_exc(file=sys.stderr)
+                    resp = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+                try:
+                    proto_out.write(json.dumps(resp, ensure_ascii=False) + "\n")
+                    proto_out.flush()
+                except BrokenPipeError:
+                    break
+        finally:
+            if proto_out is not sys.stdout:
+                try:
+                    proto_out.close()
+                except Exception:
+                    pass
+            if proto_in is not sys.stdin:
+                try:
+                    proto_in.close()
+                except Exception:
+                    pass

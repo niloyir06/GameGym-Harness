@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -102,6 +103,40 @@ def _truncate(text: str, limit: int = 16000) -> str:
     return text[:half] + f"\n... [truncated {len(text) - limit} chars] ...\n" + text[-half:]
 
 
+def _kill_process_tree(proc: subprocess.Popen[str]) -> None:
+    """Terminate a subprocess and its entire process group so background jobs don't survive."""
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
+def _compact_messages(messages: list[dict[str, Any]], max_total_chars: int = 240_000, keep_recent: int = 24) -> None:
+    """Compact older tool outputs in-place when history exceeds `max_total_chars`, preserving tool_call_id pairing."""
+    total = sum(len(str(m.get("content") or "")) for m in messages)
+    if total <= max_total_chars or len(messages) <= keep_recent + 2:
+        return
+    cutoff = len(messages) - keep_recent
+    for idx in range(2, cutoff):
+        m = messages[idx]
+        if m.get("role") == "tool":
+            c = str(m.get("content") or "")
+            if len(c) > 400:
+                m["content"] = c[:180] + f"\n... [compacted {len(c) - 360} chars] ...\n" + c[-180:]
+        elif m.get("role") == "assistant":
+            c = str(m.get("content") or "")
+            if len(c) > 800:
+                m["content"] = c[:400] + "\n... [compacted] ...\n" + c[-300:]
+
+
 class LiteLLMRunner(AgentRunner):
     """Minimal neutral tool-use loop over `litellm.completion` with raw JSONL tracing."""
 
@@ -152,6 +187,7 @@ class LiteLLMRunner(AgentRunner):
                     cost_usd=cost_usd,
                 )
 
+            _compact_messages(messages)
             resp = litellm.completion(model=cfg.model, messages=messages, tools=TOOLS_SPEC)
             usage = getattr(resp, "usage", None)
             if usage:
@@ -238,18 +274,31 @@ class LiteLLMRunner(AgentRunner):
                 cmd = str(args.get("command", ""))
                 rem = max(5, int(deadline - time.time()))
                 timeout = min(int(args.get("timeout_sec", 1800)), rem)
-                proc = subprocess.run(
+                proc = subprocess.Popen(
                     cmd,
                     shell=True,
                     cwd=str(sandbox_dir),
                     env=env,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
                     errors="replace",
-                    timeout=timeout,
+                    start_new_session=(os.name != "nt"),
                 )
-                combined = (proc.stdout or "") + (("\n[stderr]\n" + proc.stderr) if proc.stderr else "")
-                return combined, proc.returncode
+                try:
+                    out, err = proc.communicate(timeout=timeout)
+                    combined = (out or "") + (("\n[stderr]\n" + err) if err else "")
+                    # Ensure no detached background GPU jobs outlive the bash call
+                    _kill_process_tree(proc)
+                    return combined, proc.returncode
+                except subprocess.TimeoutExpired:
+                    _kill_process_tree(proc)
+                    try:
+                        out, err = proc.communicate(timeout=5)
+                    except Exception:
+                        out, err = "", ""
+                    combined = (out or "") + (("\n[stderr]\n" + err) if err else "")
+                    return f"{combined}\n[TIMEOUT after {timeout}s — process group terminated]", 124
             if name == "read_file":
                 target = resolve_sandbox_path(sandbox_dir, str(args["path"]), scratch_dir)
                 lines = target.read_text(encoding="utf-8", errors="replace").splitlines()

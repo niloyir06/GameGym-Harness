@@ -15,6 +15,7 @@ def launch_local_fleet(
     out_dir: Path,
     gpus: list[str],
     extra_args: list[str],
+    max_retries: int = 1,
 ) -> dict[str, int]:
     """Drain all `*.yaml` seeds in `seeds_dir` across `gpus` in parallel (1 worker per GPU)."""
     seed_files = sorted(seeds_dir.glob("*.yaml"))
@@ -50,15 +51,25 @@ def launch_local_fleet(
                 gpu_id,
                 *extra_args,
             ]
-            t0 = time.time()
-            with open(log_file, "w", encoding="utf-8") as fh:
-                proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT)
+            rc = 1
+            for attempt in range(1, max(1, max_retries + 1) + 1):
+                t0 = time.time()
+                mode = "w" if attempt == 1 else "a"
+                with open(log_file, mode, encoding="utf-8") as fh:
+                    if attempt > 1:
+                        fh.write(f"\n=== FLEET RETRY {attempt}/{max_retries + 1} ===\n")
+                        fh.flush()
+                    proc = subprocess.run(cmd, stdout=fh, stderr=subprocess.STDOUT)
+                rc = proc.returncode
+                with lock:
+                    print(
+                        f"[fleet gpu={gpu_id}] {run_id} attempt={attempt} rc={rc} wall={time.time() - t0:.1f}s",
+                        flush=True,
+                    )
+                if rc == 0:
+                    break
             with lock:
-                results[run_id] = proc.returncode
-                print(
-                    f"[fleet gpu={gpu_id}] {run_id} rc={proc.returncode} wall={time.time() - t0:.1f}s",
-                    flush=True,
-                )
+                results[run_id] = rc
             q.task_done()
 
     threads = [threading.Thread(target=worker, args=(g,), daemon=False) for g in gpus]

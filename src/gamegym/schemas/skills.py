@@ -167,15 +167,17 @@ class ComputeBudget(BaseModel):
     phase_a_max_turns: int = 60
     phase_b_max_minutes: int = 360
     phase_b_max_turns: int = 120
-    phase_b_max_grpo_steps: int = 600
+    phase_b_max_grpo_steps: int | None = None  # Deprecated; wall-clock minutes is the paradigm-neutral budget
     max_seq_len: int = 6144
     eval_seq_len: int = 4096
     eval_max_turn_tokens: int = 24
     eval_rollout_batch: int = 64
+    eval_stochastic_seeds: list[int] = Field(default_factory=lambda: [11, 22, 33])
 
     @property
     def max_oracle_tokens_est(self) -> int:
-        return int(0.8 * self.eval_seq_len)
+        # Leave ~2.2x headroom over shortest oracle so real RL rollouts don't truncate.
+        return int(0.45 * self.eval_seq_len)
 
 
 class SeedSpec(BaseModel):

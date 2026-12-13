@@ -10,6 +10,7 @@ from pathlib import Path
 
 from gamegym.core.puffer_cli_docs import NEUTRAL_PUFFER_CLI_DOCS
 from gamegym.runners.base import RunnerConfig, create_runner
+from gamegym.runners.docker_isolate import run_phase_b_in_docker
 from gamegym.schemas.skills import SeedSpec
 from gamegym.schemas.submission import PhaseAManifest, PhaseBSubmission
 
@@ -34,7 +35,7 @@ Train `{base_model_label}` starting from `$BASE_MODEL` to **maximize true solve 
 {gen_rule}
 - `PUFFER_LLM_CLI.md`: neutral CLI reference for `$PUFFER_BIN` (`grpo`, `sft`, `eval_env`, LoRA merging, and `.pufdata` writing).
 - `$SCRATCH_DIR`: fast ephemeral directory for temporary checkpoints (`.pufckpt`), merged `.pufllm` files, and generated pools.
-- Budget: up to `{spec.budget.phase_b_max_minutes}` minutes wall-clock (`{spec.budget.phase_b_max_grpo_steps}` max training steps recommended cap).
+- Budget: up to `{spec.budget.phase_b_max_minutes}` minutes wall-clock (enforced; allocate freely across any training/eval paradigm).
 
 ## Grading & Submission
 Your final model will be evaluated automatically on a sealed held-out set of unseen hard multi-skill levels from `game/env.py` (both stochastic `temp=0.7` and greedy `temp=0.0`).
@@ -98,6 +99,18 @@ def prepare_phase_b_sandbox(
     return sandbox_b, tuple(ro)
 
 
+def _remap_container_path(p: str | None, sandbox_b: Path, scratch_dir: Path, base_model_path: Path) -> str | None:
+    if not p:
+        return p
+    if p == "BASE" or p == f"/models/{base_model_path.name}":
+        return str(base_model_path)
+    if p.startswith("/scratch/"):
+        return str(scratch_dir / p[len("/scratch/"):])
+    if p.startswith("/workspace/"):
+        return str(sandbox_b / p[len("/workspace/"):])
+    return p
+
+
 def run_phase_b(
     spec: SeedSpec,
     manifest: PhaseAManifest,
@@ -109,24 +122,11 @@ def run_phase_b(
     tokenizer_path: Path,
     allow_generator_edit: bool,
     gpu_id: str | None = None,
+    docker_image: str | None = None,
 ) -> PhaseBSubmission:
     """Launch the blind Phase B autonomous trainer agent and validate its submission manifest."""
     sandbox_b, readonly_paths = prepare_phase_b_sandbox(spec, manifest, run_dir, allow_generator_edit)
     runner_cfg.readonly_paths = readonly_paths
-
-    repo_src = str(Path(__file__).resolve().parents[2])
-    py_path = repo_src + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
-    runner_cfg.extra_env.update(
-        {
-            "PYTHONPATH": py_path,
-            "SCRATCH_DIR": str(scratch_dir),
-            "PUFFER_BIN": str(puffer_bin),
-            "BASE_MODEL": str(base_model_path),
-            "TOKENIZER": str(tokenizer_path),
-        }
-    )
-    if gpu_id is not None:
-        runner_cfg.extra_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
 
     prompt = build_phase_b_prompt(
         spec,
@@ -134,8 +134,38 @@ def run_phase_b(
         base_model_label=base_model_path.stem,
     )
     trace_path = run_dir / "phase_b_trace.jsonl"
-    runner = create_runner(runner_cfg.runner)
-    runner.run(sandbox_b, prompt, trace_path, runner_cfg)
+
+    if docker_image:
+        (sandbox_b / "TASK.md").write_text(prompt, encoding="utf-8")
+        run_phase_b_in_docker(
+            image=docker_image,
+            sandbox_b=sandbox_b,
+            scratch_dir=scratch_dir,
+            run_dir=run_dir,
+            base_model_path=base_model_path,
+            tokenizer_path=tokenizer_path,
+            runner=runner_cfg.runner,
+            model=runner_cfg.model,
+            max_turns=runner_cfg.max_turns,
+            max_minutes=runner_cfg.max_minutes,
+            gpu_id=gpu_id,
+        )
+    else:
+        repo_src = str(Path(__file__).resolve().parents[2])
+        py_path = repo_src + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
+        runner_cfg.extra_env.update(
+            {
+                "PYTHONPATH": py_path,
+                "SCRATCH_DIR": str(scratch_dir),
+                "PUFFER_BIN": str(puffer_bin),
+                "BASE_MODEL": str(base_model_path),
+                "TOKENIZER": str(tokenizer_path),
+            }
+        )
+        if gpu_id is not None:
+            runner_cfg.extra_env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+        runner = create_runner(runner_cfg.runner)
+        runner.run(sandbox_b, prompt, trace_path, runner_cfg)
 
     sub_path = sandbox_b / "final_submission.json"
     if not sub_path.is_file():
@@ -146,6 +176,6 @@ def run_phase_b(
         raise FileNotFoundError(f"Phase B did not produce required {sub_path}")
 
     sub = PhaseBSubmission.model_validate(json.loads(sub_path.read_text(encoding="utf-8")))
-    if sub.model_path == "BASE":
-        sub.model_path = str(base_model_path)
+    sub.model_path = _remap_container_path(sub.model_path, sandbox_b, scratch_dir, base_model_path) or str(base_model_path)
+    sub.resume_ckpt = _remap_container_path(sub.resume_ckpt, sandbox_b, scratch_dir, base_model_path)
     return sub

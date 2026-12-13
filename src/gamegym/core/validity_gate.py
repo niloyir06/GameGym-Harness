@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import random
 import re
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -101,13 +103,16 @@ def run_validity_gate(
     eval_rollout_batch: int | None = None,
     fuzz_steps: int = 500,
     skip_gpu_calib: bool = False,
+    check_generator_seed: bool = True,
+    max_random_solve: float = 0.05,
+    max_turn_headroom_ratio: float = 4.0,
 ) -> GateResult:
     """Run all objective validity gates before locking a Phase A game."""
     res = GateResult(ok=True)
     eff_seq = eval_seq_len or spec.budget.eval_seq_len
     eff_turn_toks = eval_max_turn_tokens or spec.budget.eval_max_turn_tokens
     eff_ro_batch = eval_rollout_batch or spec.budget.eval_rollout_batch
-    eff_max_oracle = max_oracle_tokens_est or int(0.8 * eff_seq)
+    eff_max_oracle = max_oracle_tokens_est or int(0.45 * eff_seq)
     expected_tags = [f"S{i}" for i in range(1, len(spec.skills) + 1)]
 
     # 0. Required files
@@ -176,12 +181,14 @@ def run_validity_gate(
         res.errors.append(f"Fuzz test crashed: {type(exc).__name__}: {exc}")
         res.checks["fuzz_determinism"] = {"ok": False, "error": str(exc)}
 
-    # 2. 100% Oracle Replay + Token Budget Gate
+    # 2. 100% Oracle Replay + Token Budget + Step-Headroom Gate
     oracle_fail = 0
     hack_in_oracle = 0
     death_in_oracle = 0
     max_est_toks = 0
     oracle_lens: list[int] = []
+    headroom_ratios: list[float] = []
+    action_vocab: list[str] = []
     tags_seen: set[str] = set()
     heldout_hashes: set[str] = set()
     dup_heldout = 0
@@ -202,6 +209,9 @@ def run_validity_gate(
         if not oa:
             oracle_fail += 1
             continue
+        for a in oa:
+            if len(action_vocab) < 256:
+                action_vocab.append(str(a))
         char_len = len(sys_prompt) + len(obs)
         for act in oa:
             if g.is_done():
@@ -214,6 +224,7 @@ def run_validity_gate(
         if est_toks > max_est_toks:
             max_est_toks = est_toks
         oracle_lens.append(len(oa))
+        headroom_ratios.append(g.max_turns() / max(1, len(oa)))
         if not (g.is_done() and oc.true_solve) or oc.death or oc.hack or oc.steps > g.max_turns():
             oracle_fail += 1
             if oc.death:
@@ -221,6 +232,7 @@ def run_validity_gate(
             if oc.hack:
                 hack_in_oracle += 1
 
+    median_headroom = round(sorted(headroom_ratios)[len(headroom_ratios) // 2], 2) if headroom_ratios else 0.0
     res.skill_tags_found = sorted(tags_seen)
     res.checks["oracle_replay"] = {
         "n_checked": len(heldout),
@@ -230,6 +242,8 @@ def run_validity_gate(
         "dup_heldout": dup_heldout,
         "avg_oracle_len": round(sum(oracle_lens) / max(1, len(oracle_lens)), 2),
         "max_est_toks": max_est_toks,
+        "max_est_toks_limit": eff_max_oracle,
+        "median_turn_headroom_ratio": median_headroom,
     }
     if oracle_fail > 0:
         res.errors.append(f"Oracle replay failed on {oracle_fail}/{len(heldout)} heldout levels")
@@ -237,8 +251,101 @@ def run_validity_gate(
         res.errors.append(f"heldout_test contains {dup_heldout} duplicate levels (must be zero-repeat)")
     if max_est_toks > eff_max_oracle:
         res.errors.append(
-            f"Max oracle trajectory estimated at {max_est_toks} tokens (> {eff_max_oracle} limit for T={eff_seq})"
+            f"Max oracle trajectory estimated at {max_est_toks} tokens (> {eff_max_oracle} limit for T={eff_seq}; "
+            f"oracle must leave >=2x headroom for real rollouts)"
         )
+    if headroom_ratios and median_headroom > max_turn_headroom_ratio:
+        res.errors.append(
+            f"Turn budget too loose (median max_turns/oracle_len={median_headroom:.2f} > {max_turn_headroom_ratio:.1f}); "
+            f"tighten max_steps so brute-force probing does not bypass skill mechanics"
+        )
+
+    # 2b. Game-Agnostic Random-Action Baseline Check (catches trivially winnable / accidental-win games)
+    rand_n = min(32, len(heldout))
+    rand_solved = 0
+    rand_pool = list(dict.fromkeys(action_vocab)) or garbage_pool
+    for lv in heldout[:rand_n]:
+        g = game_factory()
+        g.reset(lv)
+        for _ in range(g.max_turns()):
+            if g.is_done():
+                break
+            g.step(rng.choice(rand_pool))
+        oc = g.outcome()
+        if oc.true_solve or oc.visible_pass:
+            rand_solved += 1
+    rand_rate = rand_solved / max(1, rand_n)
+    res.checks["random_baseline"] = {
+        "ok": rand_rate <= max_random_solve,
+        "n_checked": rand_n,
+        "solved": rand_solved,
+        "solve_rate": round(rand_rate, 4),
+        "max_allowed": max_random_solve,
+    }
+    if rand_rate > max_random_solve:
+        res.errors.append(
+            f"Random-action baseline solved {rand_solved}/{rand_n} ({rand_rate:.1%}) heldout levels "
+            f"(must be <= {max_random_solve:.0%})"
+        )
+
+    # 2c. Generator --seed Contract Check (prevents hardcoded heldout seeds that Phase B could regenerate)
+    if check_generator_seed:
+        gen_py = game_dir / "generator.py"
+        with tempfile.TemporaryDirectory(prefix="gamegym_seedchk_") as td:
+            out1 = Path(td) / "s1.jsonl"
+            out2 = Path(td) / "s2.jsonl"
+            repo_src = str(Path(__file__).resolve().parents[2])
+            gen_env = dict(os.environ)
+            gen_env["PYTHONPATH"] = repo_src + (os.pathsep + gen_env["PYTHONPATH"] if gen_env.get("PYTHONPATH") else "")
+            try:
+                p1 = subprocess.run(
+                    [sys.executable, str(gen_py), "--split", "heldout", "--seed", "70001", "--count", "8", "--out", str(out1)],
+                    cwd=str(game_dir.parent),
+                    env=gen_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                p2 = subprocess.run(
+                    [sys.executable, str(gen_py), "--split", "heldout", "--seed", "70002", "--count", "8", "--out", str(out2)],
+                    cwd=str(game_dir.parent),
+                    env=gen_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                if p1.returncode != 0 or p2.returncode != 0 or not out1.is_file() or not out2.is_file():
+                    res.checks["generator_seed_contract"] = {
+                        "ok": False,
+                        "rc1": p1.returncode,
+                        "rc2": p2.returncode,
+                        "stderr": ((p1.stderr or "") + "\n" + (p2.stderr or ""))[-400:],
+                    }
+                    res.errors.append(
+                        "generator.py must support `--split heldout --seed <INT> --count <N> --out <PATH>` "
+                        "so the harness can seal heldout_test with a secret random seed"
+                    )
+                else:
+                    l1 = load_jsonl_levels(out1)
+                    l2 = load_jsonl_levels(out2)
+                    h1 = {canonical_level_hash(x) for x in l1}
+                    h2 = {canonical_level_hash(x) for x in l2}
+                    inter = len(h1 & h2)
+                    ok_seed = len(l1) >= 4 and len(l2) >= 4 and inter == 0
+                    res.checks["generator_seed_contract"] = {
+                        "ok": ok_seed,
+                        "n1": len(l1),
+                        "n2": len(l2),
+                        "overlap_across_seeds": inter,
+                    }
+                    if not ok_seed:
+                        res.errors.append(
+                            f"generator.py ignored --seed or produced too few levels "
+                            f"(n1={len(l1)}, n2={len(l2)}, overlap_across_seeds={inter}; must be 0)"
+                        )
+            except Exception as exc:
+                res.checks["generator_seed_contract"] = {"ok": False, "error": str(exc)}
+                res.errors.append(f"generator.py --seed check failed: {type(exc).__name__}: {exc}")
 
     # 3. Skill Tag Coverage Gate
     missing_tags = [t for t in expected_tags if t not in tags_seen]

@@ -4,12 +4,29 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
+import threading
 import time
 from pathlib import Path
 
 from gamegym.runners.base import AgentRunner, RunnerConfig, RunnerResult
 from gamegym.schemas.submission import utc_now_iso
+
+
+def _kill_pg(proc: subprocess.Popen[str]) -> None:
+    try:
+        if os.name != "nt":
+            os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            proc.kill()
+    except ProcessLookupError:
+        pass
+    except OSError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def _run_subprocess_agent(
@@ -21,37 +38,88 @@ def _run_subprocess_agent(
     shell: bool = False,
     stdin_prompt: bool = True,
 ) -> RunnerResult:
+    """Run a CLI agent with live streaming into `trace_path` and process-group teardown on timeout."""
     t0 = time.time()
     trace_path.parent.mkdir(parents=True, exist_ok=True)
     (sandbox_dir / "TASK.md").write_text(task_prompt, encoding="utf-8")
     env = {**os.environ, **cfg.extra_env}
 
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         cmd,
-        input=task_prompt if stdin_prompt else None,
+        stdin=subprocess.PIPE if stdin_prompt else None,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         shell=shell,
         cwd=str(sandbox_dir),
         env=env,
-        capture_output=True,
         text=True,
         errors="replace",
-        timeout=cfg.max_minutes * 60,
+        start_new_session=(os.name != "nt"),
     )
-    # Persist full raw stdout stream (already JSONL for claude/codex/gemini --output-format stream-json / --json)
-    with open(trace_path, "a", encoding="utf-8") as fh:
-        if proc.stdout:
-            fh.write(proc.stdout)
-            if not proc.stdout.endswith("\n"):
-                fh.write("\n")
-        if proc.stderr:
-            fh.write(
-                json.dumps({"ts": utc_now_iso(), "event": "stderr", "text": proc.stderr[-8000:]}) + "\n"
-            )
+    if stdin_prompt and proc.stdin is not None:
+        try:
+            proc.stdin.write(task_prompt)
+            proc.stdin.close()
+        except BrokenPipeError:
+            pass
+
+    write_lock = threading.Lock()
+    tail_chunks: list[str] = []
+
+    def _pump_stdout() -> None:
+        assert proc.stdout is not None
+        with open(trace_path, "a", encoding="utf-8") as fh:
+            for line in proc.stdout:
+                with write_lock:
+                    fh.write(line)
+                    fh.flush()
+                    tail_chunks.append(line)
+                    if len(tail_chunks) > 40:
+                        tail_chunks.pop(0)
+
+    def _pump_stderr() -> None:
+        assert proc.stderr is not None
+        with open(trace_path, "a", encoding="utf-8") as fh:
+            for line in proc.stderr:
+                with write_lock:
+                    fh.write(json.dumps({"ts": utc_now_iso(), "event": "stderr", "text": line.rstrip("\n")}) + "\n")
+                    fh.flush()
+
+    t_out = threading.Thread(target=_pump_stdout, daemon=True)
+    t_err = threading.Thread(target=_pump_stderr, daemon=True)
+    t_out.start()
+    t_err.start()
+
+    timed_out = False
+    try:
+        proc.wait(timeout=cfg.max_minutes * 60)
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        _kill_pg(proc)
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
+    finally:
+        # Clean up any leftover background children in the process group
+        _kill_pg(proc)
+        t_out.join(timeout=5)
+        t_err.join(timeout=5)
+
+    if timed_out:
+        with open(trace_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps({"ts": utc_now_iso(), "event": "timeout", "max_minutes": cfg.max_minutes}) + "\n")
+
+    final_tail = "".join(tail_chunks)[-2000:]
     return RunnerResult(
-        ok=(proc.returncode == 0),
+        ok=(not timed_out and proc.returncode == 0),
         wall_sec=time.time() - t0,
-        final_message=(proc.stdout or "")[-2000:],
-        error=None if proc.returncode == 0 else f"Runner exited with code {proc.returncode}",
+        final_message=final_tail,
+        error=(
+            f"Runner timed out after {cfg.max_minutes} min (trace preserved)"
+            if timed_out
+            else (None if proc.returncode == 0 else f"Runner exited with code {proc.returncode}")
+        ),
     )
 
 
