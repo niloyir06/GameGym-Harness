@@ -472,6 +472,37 @@ def test_ipc_stdout_isolation_and_slot_exception_resilience(tmp_path: Path):
     proc.wait(timeout=5)
     assert proc.returncode == 0
 
+    # Also test ValueError inside reset() is caught gracefully (not re-raised as fatal!)
+    bad_reset_env = MINI_GAME_ENV.replace(
+        'self.state = int(level["init"])',
+        'if level.get("bad_reset"): raise ValueError("ordinary game ValueError in reset")\n        self.state = int(level["init"])',
+    )
+    (game_dir / "env.py").write_text(bad_reset_env, encoding="utf-8")
+    data_p.write_text(
+        json.dumps({"init": 0, "target": 3, "budget": 5, "max_steps": 10, "bad_reset": True, "tags": ["S1"], "hard": False, "drill": 0}) + "\n",
+        encoding="utf-8",
+    )
+    proc2 = subprocess.Popen(
+        [sys.executable, str(game_dir / "worker.py")],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONPATH": repo_src},
+    )
+    assert proc2.stdin and proc2.stdout
+    proc2.stdin.write(json.dumps({"op": "init", "data": str(data_p), "curriculum": "none"}) + "\n")
+    proc2.stdin.flush()
+    assert json.loads(proc2.stdout.readline())["ok"]
+    proc2.stdin.write(json.dumps({"op": "reset_batch", "salt": 1, "slots": [{"slot": 0, "task_idx": 0}]}) + "\n")
+    proc2.stdin.flush()
+    rr = json.loads(proc2.stdout.readline())
+    assert rr["ok"] and rr["items"][0]["done"] is True and rr["items"][0]["outcome"]["reward"] == 0.0
+    proc2.stdin.write(json.dumps({"op": "close"}) + "\n")
+    proc2.stdin.flush()
+    proc2.wait(timeout=5)
+    assert proc2.returncode == 0
+
 
 def test_phase_c_full_file_hash_integrity_and_docker_cmd(tmp_path: Path):
     from gamegym.core.storage import sha256_file
@@ -745,6 +776,14 @@ def test_analyze_fleet_filters_unaudited_and_scratch_cleanup(tmp_path: Path):
 
     summary_docker, _ = analyze_fleet(runs, docker_only=True)
     assert summary_docker["n_graded_runs"] == 1
+
+    # If ALL runs fail integrity, mean_stoch_solve MUST be 0.0 (never silently include failed runs)
+    only_bad = tmp_path / "only_bad"
+    rb = only_bad / "r_bad" / "phase_c"
+    rb.mkdir(parents=True)
+    (rb / "grade.json").write_text((r2 / "grade.json").read_text(encoding="utf-8"), encoding="utf-8")
+    sum_bad, _ = analyze_fleet(only_bad)
+    assert sum_bad["n_integrity_ok_runs"] == 0 and sum_bad["mean_stoch_solve"] == 0.0
 
     # Scratch cleanup deletes intermediates while preserving submitted merged model
     sc = tmp_path / "scratch"

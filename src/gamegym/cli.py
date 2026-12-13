@@ -202,9 +202,12 @@ def cmd_run(args: argparse.Namespace) -> None:
             state.save(state_path)
             if args.cleanup_scratch:
                 keep: list[Path] = []
-                mp = Path(submission.model_path)
-                if mp.is_file() and mp.resolve().is_relative_to(scratch_dir.resolve()):
-                    keep.append(mp)
+                for cand in (submission.model_path, submission.resume_ckpt):
+                    if not cand:
+                        continue
+                    cp = Path(cand)
+                    if cp.is_file() and cp.resolve().is_relative_to(scratch_dir.resolve()):
+                        keep.append(cp)
                 n_rm = cleanup_scratch_dir(scratch_dir, preserve_paths=tuple(keep))
                 print(f"[scratch cleanup] removed {n_rm} ephemeral files from {scratch_dir} (preserved {len(keep)})")
             print(

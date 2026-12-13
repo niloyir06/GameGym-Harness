@@ -18,6 +18,10 @@ from pathlib import Path
 from typing import Any
 
 
+class _SingleStepConfigError(ValueError):
+    """Raised when --single-step is enabled on a game lacking both live solver and oracle_actions."""
+
+
 @contextlib.contextmanager
 def _slot_time_limit(seconds: int):
     """Per-slot wall-clock guard on POSIX so one hung game/solver cannot stall a whole batch."""
@@ -364,7 +368,7 @@ class IPCWorkerServer:
         self.n_slot_crashes: int = 0
         self._recent_episodes: collections.deque[int] = collections.deque(maxlen=200)
         self.max_crash_rate: float = float(os.environ.get("GAMEGYM_MAX_CRASH_RATE", "0.10"))
-        self.slot_timeout_sec: int = int(os.environ.get("GAMEGYM_SLOT_TIMEOUT_SEC", "2"))
+        self.slot_timeout_sec: int = int(os.environ.get("GAMEGYM_SLOT_TIMEOUT_SEC", "3"))
 
     def _record_slot_crash(self, slot: int, msg: str) -> None:
         self.n_slot_crashes += 1
@@ -379,12 +383,8 @@ class IPCWorkerServer:
             file=sys.stderr,
             flush=True,
         )
-        # Abort if crash rate over the rolling window exceeds max_crash_rate (after min 20 samples),
-        # or if >=10 crashes occur immediately within the first 20 episodes.
-        if self.max_crash_rate > 0 and (
-            (recent_n >= 20 and crash_rate >= self.max_crash_rate)
-            or (recent_n < 20 and recent_crashes >= 10)
-        ):
+        # Require >=64 episodes before rate-aborting so 1 bad level repeated across a GRPO group cannot kill a run
+        if self.max_crash_rate > 0 and recent_n >= 64 and crash_rate >= self.max_crash_rate:
             raise RuntimeError(
                 f"Game worker aborted: rolling crash rate {recent_crashes}/{recent_n} ({crash_rate:.1%}) "
                 f">= {self.max_crash_rate:.0%} (last: {msg})"
@@ -497,7 +497,7 @@ class IPCWorkerServer:
                         if not path:
                             path = g.oracle_solve_current() or []
                         if single_step and not path:
-                            raise ValueError(
+                            raise _SingleStepConfigError(
                                 f"--single-step={single_step} requires oracle_solve_current() or level['oracle_actions'], "
                                 f"but level #{li} has neither."
                             )
@@ -542,7 +542,7 @@ class IPCWorkerServer:
                     "label": level_label(lv, li),
                     "outcome": self._compute_outcome(slot) if done else None,
                 }
-        except ValueError:
+        except _SingleStepConfigError:
             raise
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)

@@ -80,7 +80,7 @@ def analyze_fleet(runs_dir: Path, docker_only: bool = False) -> tuple[dict[str, 
     rows.sort(key=lambda r: (r["integrity"], r["stoch_solve"]), reverse=True)
     valid_rows = [r for r in rows if r["integrity"]]
     docker_rows = [r for r in valid_rows if r["isolation"] == "docker"]
-    metric_rows = valid_rows or rows
+    metric_rows = valid_rows
     summary = {
         "n_graded_runs": len(rows),
         "n_integrity_ok_runs": len(valid_rows),
