@@ -193,6 +193,7 @@ class AuditSummary(BaseModel):
     interventions: list[SelfInterventionRecord] = Field(default_factory=list)
     top_remaining_failure_modes: list[str] = Field(default_factory=list)
     integrity_verdict: Literal["clean", "suspicious", "failed", "unaudited"] = "clean"
+    auditor_ran_probe: bool = False
     executive_summary: str = ""
     audited_at: str = Field(default_factory=utc_now_iso)
 

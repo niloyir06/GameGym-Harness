@@ -319,8 +319,13 @@ def run_phase_c(
             run_dir=run_dir,
             auditor_model=auditor_model,
         )
-        if proc_aud.returncode != 0 or not (out_dir / "audit_summary.json").is_file():
+        audit_out = out_dir / "audit_out"
+        if proc_aud.returncode != 0 or not (audit_out / "audit_summary.json").is_file():
             raise RuntimeError(f"Containerized Phase C auditor failed (rc={proc_aud.returncode})")
+        for fname in ("audit_summary.json", "audit_report.md", "auditor_trace.jsonl"):
+            src_f = audit_out / fname
+            if src_f.is_file():
+                shutil.copy2(src_f, out_dir / fname)
         summary = AuditSummary.model_validate(json.loads((out_dir / "audit_summary.json").read_text(encoding="utf-8")))
         return grade, summary
 

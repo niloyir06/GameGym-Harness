@@ -24,7 +24,7 @@ API_KEY_ENV_VARS: tuple[str, ...] = (
     "AWS_DEFAULT_REGION",
     "GAMEGYM_IPC_TIMEOUT_SEC",
     "GAMEGYM_SLOT_TIMEOUT_SEC",
-    "GAMEGYM_MAX_SLOT_CRASHES",
+    "GAMEGYM_MAX_CRASH_RATE",
 )
 
 
@@ -262,11 +262,11 @@ def run_phase_c_audit_in_docker(
     auditor_model: str,
     extra_env_vars: Iterable[str] = API_KEY_ENV_VARS,
 ) -> subprocess.CompletedProcess[str]:
-    """Run Phase C Auditor inside `gamegym-worker` (read-only run_dir, writable phase_c/)."""
+    """Run Phase C Auditor inside `gamegym-worker` with `/run_dir` strictly read-only (including grade.json)."""
     safe_id = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in run_dir.name)[:32]
     cname = f"gamegym_pc_{safe_id}_{os.getpid()}"
-    phase_c_dir = run_dir / "phase_c"
-    phase_c_dir.mkdir(parents=True, exist_ok=True)
+    audit_out = run_dir / "phase_c" / "audit_out"
+    audit_out.mkdir(parents=True, exist_ok=True)
     cmd: list[str] = [
         "docker",
         "run",
@@ -282,7 +282,7 @@ def run_phase_c_audit_in_docker(
         "-v",
         f"{run_dir.resolve()}:/run_dir:ro",
         "-v",
-        f"{phase_c_dir.resolve()}:/run_dir/phase_c",
+        f"{audit_out.resolve()}:/audit_out",
         "-w",
         "/run_dir",
     ]
@@ -297,6 +297,8 @@ def run_phase_c_audit_in_docker(
             "run-isolated-audit",
             "--run-dir",
             "/run_dir",
+            "--audit-out",
+            "/audit_out",
             "--auditor-model",
             auditor_model,
         ]

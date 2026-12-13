@@ -362,20 +362,32 @@ class IPCWorkerServer:
         self.slot_max_turns: dict[int, int] = {}
         self.slot_crashed: dict[int, str] = {}
         self.n_slot_crashes: int = 0
-        self.max_slot_crashes: int = int(os.environ.get("GAMEGYM_MAX_SLOT_CRASHES", "10"))
-        self.slot_timeout_sec: int = int(os.environ.get("GAMEGYM_SLOT_TIMEOUT_SEC", "5"))
+        self._recent_episodes: collections.deque[int] = collections.deque(maxlen=200)
+        self.max_crash_rate: float = float(os.environ.get("GAMEGYM_MAX_CRASH_RATE", "0.10"))
+        self.slot_timeout_sec: int = int(os.environ.get("GAMEGYM_SLOT_TIMEOUT_SEC", "2"))
 
     def _record_slot_crash(self, slot: int, msg: str) -> None:
         self.n_slot_crashes += 1
+        self._recent_episodes.append(1)
         self.slot_crashed[slot] = msg
+        recent_n = len(self._recent_episodes)
+        recent_crashes = sum(self._recent_episodes)
+        crash_rate = recent_crashes / max(1, recent_n)
         print(
-            f"[IPC SLOT CRASH #{self.n_slot_crashes}/{self.max_slot_crashes}] slot={slot}: {msg}",
+            f"[IPC SLOT CRASH total={self.n_slot_crashes} recent={recent_crashes}/{recent_n} ({crash_rate:.1%})] "
+            f"slot={slot}: {msg}",
             file=sys.stderr,
             flush=True,
         )
-        if self.max_slot_crashes > 0 and self.n_slot_crashes >= self.max_slot_crashes:
+        # Abort if crash rate over the rolling window exceeds max_crash_rate (after min 20 samples),
+        # or if >=10 crashes occur immediately within the first 20 episodes.
+        if self.max_crash_rate > 0 and (
+            (recent_n >= 20 and crash_rate >= self.max_crash_rate)
+            or (recent_n < 20 and recent_crashes >= 10)
+        ):
             raise RuntimeError(
-                f"Game worker aborted after {self.n_slot_crashes} slot crashes (last: {msg})"
+                f"Game worker aborted: rolling crash rate {recent_crashes}/{recent_n} ({crash_rate:.1%}) "
+                f">= {self.max_crash_rate:.0%} (last: {msg})"
             )
 
     @staticmethod
@@ -458,11 +470,80 @@ class IPCWorkerServer:
         self.slot_sp_d0[slot] = -1
         self.slot_crashed.pop(slot, None)
 
+        single_step = int(self.cfg.get("single_step", 0))
+        start_back = int(self.cfg.get("start_back", 0))
+        start_back_prob = float(self.cfg.get("start_back_prob", 1.0))
+        empty_think = bool(self.cfg.get("empty_think", True))
+
         try:
             with _slot_time_limit(self.slot_timeout_sec):
                 g: BaseTextGame = self.game_factory()
                 open_obs = g.reset(lv)
                 self.slots[slot] = g
+
+                if single_step or start_back > 0:
+                    h = self._mix_hash(li, salt)
+                    do_prefix = True
+                    if not single_step and start_back > 0 and start_back_prob < 1.0:
+                        u = (h >> 11) * (1.0 / 9007199254740992.0)
+                        if u >= start_back_prob:
+                            do_prefix = False
+                        else:
+                            h ^= h >> 33
+                            h = (h * 0xFF51AFD7ED558CCD) & 0xFFFFFFFFFFFFFFFF
+                            h ^= h >> 33
+                    if do_prefix:
+                        path = lv.get("oracle_actions")
+                        if not path:
+                            path = g.oracle_solve_current() or []
+                        if single_step and not path:
+                            raise ValueError(
+                                f"--single-step={single_step} requires oracle_solve_current() or level['oracle_actions'], "
+                                f"but level #{li} has neither."
+                            )
+                        if path:
+                            if start_back > 0:
+                                m = 1 + (h % start_back)
+                                k = max(0, len(path) - m)
+                            else:
+                                k = h % len(path)
+                            ap = (
+                                "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+                                if empty_think
+                                else "<|im_end|>\n<|im_start|>assistant\n"
+                            )
+                            for cmd in path[:k]:
+                                obs = g.step(cmd)
+                                open_obs += f"{ap}{cmd}<|im_end|>\n<|im_start|>user\n{obs}"
+                                if g.is_done():
+                                    break
+                            if not g.is_done():
+                                # Prefer live shortest distance d0 from current state when solver is available
+                                live_rem = g.oracle_solve_current()
+                                self.slot_ss_d0[slot] = len(live_rem) if live_rem is not None else (len(path) - k)
+
+                if float(self.cfg.get("solver_progress", 0.0)) > 0.0:
+                    rem = g.oracle_solve_current()
+                    self.slot_sp_d0[slot] = len(rem) if rem is not None else -1
+
+                max_t = 1 if single_step else g.max_turns()
+                cap = int(self.cfg.get("max_turns", 0))
+                if not single_step and cap > 0 and cap < max_t:
+                    max_t = cap
+                self.slot_max_turns[slot] = max_t
+                done = g.is_done()
+                if done:
+                    self._recent_episodes.append(0)
+                return {
+                    "slot": slot,
+                    "obs": open_obs,
+                    "max_turns": max_t,
+                    "done": done,
+                    "label": level_label(lv, li),
+                    "outcome": self._compute_outcome(slot) if done else None,
+                }
+        except ValueError:
+            raise
         except Exception as exc:
             traceback.print_exc(file=sys.stderr)
             self._record_slot_crash(slot, f"reset failed: {type(exc).__name__}: {exc}")
@@ -474,72 +555,6 @@ class IPCWorkerServer:
                 "label": level_label(lv, li),
                 "outcome": self._compute_outcome(slot),
             }
-
-        single_step = int(self.cfg.get("single_step", 0))
-        start_back = int(self.cfg.get("start_back", 0))
-        start_back_prob = float(self.cfg.get("start_back_prob", 1.0))
-        empty_think = bool(self.cfg.get("empty_think", True))
-
-        if single_step or start_back > 0:
-            h = self._mix_hash(li, salt)
-            do_prefix = True
-            if not single_step and start_back > 0 and start_back_prob < 1.0:
-                u = (h >> 11) * (1.0 / 9007199254740992.0)
-                if u >= start_back_prob:
-                    do_prefix = False
-                else:
-                    h ^= h >> 33
-                    h = (h * 0xFF51AFD7ED558CCD) & 0xFFFFFFFFFFFFFFFF
-                    h ^= h >> 33
-            if do_prefix:
-                path = lv.get("oracle_actions")
-                if not path:
-                    path = g.oracle_solve_current() or []
-                if single_step and not path:
-                    raise ValueError(
-                        f"--single-step={single_step} requires oracle_solve_current() or level['oracle_actions'], "
-                        f"but level #{li} has neither."
-                    )
-                if path:
-                    if start_back > 0:
-                        m = 1 + (h % start_back)
-                        k = max(0, len(path) - m)
-                    else:
-                        k = h % len(path)
-                    ap = (
-                        "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
-                        if empty_think
-                        else "<|im_end|>\n<|im_start|>assistant\n"
-                    )
-                    for cmd in path[:k]:
-                        obs = g.step(cmd)
-                        open_obs += f"{ap}{cmd}<|im_end|>\n<|im_start|>user\n{obs}"
-                        if g.is_done():
-                            break
-                    if not g.is_done():
-                        # Prefer live shortest distance d0 from current state when solver is available
-                        live_rem = g.oracle_solve_current()
-                        self.slot_ss_d0[slot] = len(live_rem) if live_rem is not None else (len(path) - k)
-
-        if float(self.cfg.get("solver_progress", 0.0)) > 0.0:
-            rem = g.oracle_solve_current()
-            self.slot_sp_d0[slot] = len(rem) if rem is not None else -1
-
-        max_t = 1 if single_step else g.max_turns()
-        cap = int(self.cfg.get("max_turns", 0))
-        if not single_step and cap > 0 and cap < max_t:
-            max_t = cap
-        self.slot_max_turns[slot] = max_t
-
-        done = g.is_done()
-        return {
-            "slot": slot,
-            "obs": open_obs,
-            "max_turns": max_t,
-            "done": done,
-            "label": level_label(lv, li),
-            "outcome": self._compute_outcome(slot) if done else None,
-        }
 
     def _step_one(self, slot: int, text: str) -> dict[str, Any]:
         if slot in self.slot_crashed:
@@ -579,6 +594,8 @@ class IPCWorkerServer:
                     self.slot_ss_rew[slot] = r
 
                 done = g.is_done() or bool(single_step)
+                if done:
+                    self._recent_episodes.append(0)
                 return {
                     "slot": slot,
                     "obs": obs,

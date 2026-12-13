@@ -296,19 +296,21 @@ def cmd_run_isolated_agent(args: argparse.Namespace) -> None:
 
 
 def cmd_run_isolated_audit(args: argparse.Namespace) -> None:
-    """Internal container entrypoint for Phase C Full-Session Auditor."""
+    """Internal container entrypoint for Phase C Full-Session Auditor (writes only to --audit-out)."""
     run_dir = Path(args.run_dir)
-    out_dir = run_dir / "phase_c"
+    phase_c_ro = run_dir / "phase_c"
+    out_dir = Path(args.audit_out) if args.audit_out else phase_c_ro
     out_dir.mkdir(parents=True, exist_ok=True)
     seed_yaml_text = (run_dir / "sandbox_a" / "seed_spec.yaml").read_text(encoding="utf-8")
-    digest = json.loads((out_dir / "session_digest.json").read_text(encoding="utf-8"))
-    grade = GradeReport.model_validate(json.loads((out_dir / "grade.json").read_text(encoding="utf-8")))
+    digest = json.loads((phase_c_ro / "session_digest.json").read_text(encoding="utf-8"))
+    grade = GradeReport.model_validate(json.loads((phase_c_ro / "grade.json").read_text(encoding="utf-8")))
     summary, report_md = run_session_audit(
         run_dir=run_dir,
         seed_yaml_text=seed_yaml_text,
         digest=digest,
         grade=grade,
         auditor_model=args.auditor_model,
+        audit_out_dir=out_dir,
     )
     atomic_write_json(out_dir / "audit_summary.json", summary.model_dump())
     (out_dir / "audit_report.md").write_text(report_md, encoding="utf-8")
@@ -399,6 +401,7 @@ def main(argv: list[str] | None = None) -> None:
 
     sp_aud = sub.add_parser("run-isolated-audit", help="Internal container entrypoint for Phase C Auditor")
     sp_aud.add_argument("--run-dir", required=True)
+    sp_aud.add_argument("--audit-out", default=None)
     sp_aud.add_argument("--auditor-model", required=True)
     sp_aud.set_defaults(func=cmd_run_isolated_audit)
 

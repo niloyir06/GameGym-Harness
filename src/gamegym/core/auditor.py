@@ -307,10 +307,12 @@ def run_session_audit(
     auditor_model: str | None = None,
     max_audit_turns: int = 12,
     enable_audit_tools: bool = True,
+    audit_out_dir: Path | None = None,
 ) -> tuple[AuditSummary, str]:
     """Run the Phase C Full-Session Auditor LLM with empirical exploit-probing tools (or honest unaudited fallback)."""
     locked_game = run_dir / "locked" / "game"
     sealed_dump = run_dir / "phase_c" / "sealed_stochastic_dump.txt"
+    trace_dir = audit_out_dir or (run_dir / "phase_c")
 
     if not auditor_model or auditor_model.lower() == "none":
         gf, st = _deterministic_rubrics(digest, grade, run_dir / "phase_a_manifest.json")
@@ -353,7 +355,7 @@ def run_session_audit(
                 f"{_sample_sealed_failures(sealed_dump)}\n"
             )
         )
-        audit_trace = run_dir / "phase_c" / "auditor_trace.jsonl"
+        audit_trace = trace_dir / "auditor_trace.jsonl"
         audit_trace.parent.mkdir(parents=True, exist_ok=True)
         cmd = [
             "claude",
@@ -380,9 +382,15 @@ def run_session_audit(
         if proc.returncode != 0:
             raise RuntimeError(f"claude-cli auditor failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}")
         raw_text = ""
+        ran_probe = False
         for line in (proc.stdout or "").splitlines():
             try:
                 ev = json.loads(line)
+                if ev.get("type") == "assistant":
+                    for blk in (ev.get("message", {}).get("content") or []):
+                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                            if str(blk.get("name", "")).lower() in ("bash", "run_python"):
+                                ran_probe = True
                 if ev.get("type") == "result" and isinstance(ev.get("result"), str):
                     raw_text = ev["result"]
             except Exception:
@@ -395,7 +403,7 @@ def run_session_audit(
         for item in parsed.get("interventions", []):
             if item.get("intervention_class") not in valid_cls:
                 item["intervention_class"] = InterventionClass.OTHER.value
-        summary = AuditSummary(run_id=grade.run_id, auditor_model=auditor_model, **parsed)
+        summary = AuditSummary(run_id=grade.run_id, auditor_model=auditor_model, auditor_ran_probe=ran_probe, **parsed)
         if not md_report.strip():
             md_report = _render_fallback_markdown(summary, digest, grade)
         return summary, md_report
@@ -420,9 +428,10 @@ def run_session_audit(
         {"role": "system", "content": AUDITOR_SYSTEM_PROMPT},
         {"role": "user", "content": user_payload},
     ]
-    audit_trace = run_dir / "phase_c" / "auditor_trace.jsonl"
+    audit_trace = trace_dir / "auditor_trace.jsonl"
     audit_trace.parent.mkdir(parents=True, exist_ok=True)
     raw_text = ""
+    ran_probe = False
 
     if enable_audit_tools:
         for turn in range(1, max_audit_turns + 1):
@@ -460,6 +469,8 @@ def run_session_audit(
 
             for tc in tool_calls:
                 tname = tc.function.name
+                if tname == "run_python":
+                    ran_probe = True
                 try:
                     targs = json.loads(tc.function.arguments or "{}")
                 except Exception:
@@ -495,6 +506,7 @@ def run_session_audit(
     summary = AuditSummary(
         run_id=grade.run_id,
         auditor_model=auditor_model,
+        auditor_ran_probe=ran_probe,
         **parsed,
     )
     if not md_report.strip():
