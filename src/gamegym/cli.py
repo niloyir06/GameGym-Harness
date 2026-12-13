@@ -1,0 +1,280 @@
+"""GameGym-Harness CLI: `gamegym portfolio|run|fleet|analyze|export-harbor`."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from pathlib import Path
+
+from gamegym.core.storage import fetch_uri, is_s3_uri, resolve_scratch_dir, sync_dir_to_uri
+from gamegym.fleet.analyze_fleet import analyze_fleet
+from gamegym.fleet.harbor_export import export_harbor_task
+from gamegym.fleet.launcher import launch_local_fleet
+from gamegym.fleet.portfolio import generate_portfolio, write_portfolio
+from gamegym.phases.phase_a import run_phase_a
+from gamegym.phases.phase_b import run_phase_b
+from gamegym.phases.phase_c import run_phase_c
+from gamegym.runners.base import RunnerConfig
+from gamegym.schemas.skills import ComputeBudget, SeedSpec
+from gamegym.schemas.submission import PhaseAManifest, PhaseBSubmission, RunState
+
+
+def _str2bool(v: str) -> bool:
+    if v.lower() in ("true", "1", "yes", "y"):
+        return True
+    if v.lower() in ("false", "0", "no", "n"):
+        return False
+    raise argparse.ArgumentTypeError(f"Expected boolean, got {v!r}")
+
+
+def cmd_portfolio(args: argparse.Namespace) -> None:
+    specs = generate_portfolio(
+        n=args.n,
+        seed=args.seed,
+        min_skills=args.min_skills,
+        max_skills=args.max_skills,
+        allow_generator_edit=args.allow_generator_edit,
+        heldout_size=args.heldout_size,
+        default_pool_size=args.default_pool_size,
+    )
+    rep = write_portfolio(specs, args.out)
+    print(json.dumps(rep, indent=2))
+
+
+def cmd_run(args: argparse.Namespace) -> None:
+    out_uri = args.out
+    local_run_dir = Path(args.local_work_dir) if args.local_work_dir else (
+        Path(out_uri) if not is_s3_uri(out_uri) else Path("/tmp/gamegym_runs") / Path(args.seed).stem
+    )
+    local_run_dir.mkdir(parents=True, exist_ok=True)
+
+    seed_local = fetch_uri(args.seed, local_run_dir / "seed_input.yaml")
+    spec = SeedSpec.load_yaml(seed_local)
+    if args.allow_generator_edit is not None:
+        spec.allow_generator_edit = args.allow_generator_edit
+
+    scratch_dir = resolve_scratch_dir(spec.run_id, explicit=args.scratch_dir)
+    state_path = local_run_dir / "state.json"
+    state = RunState.load(state_path) if state_path.is_file() else RunState(
+        run_id=spec.run_id, seed_path=str(seed_local), scratch_dir=str(scratch_dir)
+    )
+    state.scratch_dir = str(scratch_dir)
+    state.save(state_path)
+
+    default_puffer = Path(__file__).resolve().parents[2] / "puffer_llm" / "puffer_llm"
+    puffer_bin = Path(args.puffer_bin) if args.puffer_bin else (default_puffer if default_puffer.is_file() else None)
+    base_model = Path(args.base_model) if args.base_model else None
+    tokenizer = Path(args.tokenizer) if args.tokenizer else None
+
+    phase_a_runner = args.phase_a_runner or args.runner
+    phase_b_runner = args.phase_b_runner or args.runner
+    phase_a_model = args.phase_a_model or args.model
+    phase_b_model = args.phase_b_model or args.model
+
+    # ---- Phase A ----
+    if args.phase in ("a", "all") and state.phase_a_status != "done":
+        state.phase_a_status = "running"
+        state.save(state_path)
+        try:
+            cfg_a = RunnerConfig(
+                runner=phase_a_runner,
+                model=phase_a_model,
+                custom_cmd=args.runner_cmd,
+                max_turns=spec.budget.phase_a_max_turns,
+                max_minutes=spec.budget.phase_a_max_minutes,
+            )
+            run_phase_a(
+                spec=spec,
+                run_dir=local_run_dir,
+                scratch_dir=scratch_dir,
+                runner_cfg=cfg_a,
+                puffer_bin=puffer_bin,
+                base_model_path=base_model,
+                tokenizer_path=tokenizer,
+                skip_gpu_calib=args.skip_gpu_calib,
+            )
+            state.phase_a_status = "done"
+            state.error = None
+            state.save(state_path)
+        except Exception as exc:
+            state.phase_a_status = "failed"
+            state.error = str(exc)
+            state.save(state_path)
+            raise
+
+    manifest_path = local_run_dir / "phase_a_manifest.json"
+    if args.phase == "a":
+        if is_s3_uri(out_uri):
+            sync_dir_to_uri(local_run_dir, out_uri)
+        print(f"Phase A complete: {manifest_path}")
+        return
+
+    manifest = PhaseAManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
+
+    # ---- Phase B ----
+    if args.phase in ("b", "all") and state.phase_b_status != "done":
+        assert puffer_bin and base_model and tokenizer, "Phase B requires --puffer-bin, --base-model, --tokenizer"
+        state.phase_b_status = "running"
+        state.save(state_path)
+        try:
+            cfg_b = RunnerConfig(
+                runner=phase_b_runner,
+                model=phase_b_model,
+                custom_cmd=args.runner_cmd,
+                max_turns=spec.budget.phase_b_max_turns,
+                max_minutes=spec.budget.phase_b_max_minutes,
+            )
+            run_phase_b(
+                spec=spec,
+                manifest=manifest,
+                run_dir=local_run_dir,
+                scratch_dir=scratch_dir,
+                runner_cfg=cfg_b,
+                puffer_bin=puffer_bin,
+                base_model_path=base_model,
+                tokenizer_path=tokenizer,
+                allow_generator_edit=spec.allow_generator_edit,
+                gpu_id=args.gpu,
+            )
+            state.phase_b_status = "done"
+            state.error = None
+            state.save(state_path)
+        except Exception as exc:
+            state.phase_b_status = "failed"
+            state.error = str(exc)
+            state.save(state_path)
+            raise
+
+    if args.phase == "b":
+        if is_s3_uri(out_uri):
+            sync_dir_to_uri(local_run_dir, out_uri)
+        print(f"Phase B complete: {local_run_dir / 'sandbox_b' / 'final_submission.json'}")
+        return
+
+    # ---- Phase C ----
+    if args.phase in ("c", "all") and state.phase_c_status != "done":
+        assert puffer_bin and base_model and tokenizer, "Phase C requires --puffer-bin, --base-model, --tokenizer"
+        state.phase_c_status = "running"
+        state.save(state_path)
+        try:
+            sub_path = local_run_dir / "sandbox_b" / "final_submission.json"
+            submission = PhaseBSubmission.model_validate(json.loads(sub_path.read_text(encoding="utf-8")))
+            if submission.model_path == "BASE":
+                submission.model_path = str(base_model)
+            grade, summary = run_phase_c(
+                spec=spec,
+                manifest=manifest,
+                submission=submission,
+                run_dir=local_run_dir,
+                puffer_bin=puffer_bin,
+                base_model_path=base_model,
+                tokenizer_path=tokenizer,
+                allow_generator_edit=spec.allow_generator_edit,
+                runner_phase_a=phase_a_runner,
+                runner_phase_b=phase_b_runner,
+                auditor_model=args.auditor_model,
+                gpu_id=args.gpu,
+            )
+            state.phase_c_status = "done"
+            state.error = None
+            state.save(state_path)
+            print(
+                f"[Phase C DONE] {spec.run_id} | stoch={grade.final_stochastic.true_solve:.2%} | "
+                f"greedy={grade.final_greedy.true_solve:.2%} | delta={grade.delta_over_base35:+.2%} | "
+                f"hack={grade.final_stochastic.hack:.2%} | audit={summary.integrity_verdict}"
+            )
+        except Exception as exc:
+            state.phase_c_status = "failed"
+            state.error = str(exc)
+            state.save(state_path)
+            raise
+
+    if is_s3_uri(out_uri):
+        sync_dir_to_uri(local_run_dir, out_uri, exclude_globs=("*.pufllm",))
+
+
+def cmd_fleet(args: argparse.Namespace) -> None:
+    gpus = [g.strip() for g in args.gpus.split(",") if g.strip()]
+    res = launch_local_fleet(Path(args.seeds_dir), Path(args.out), gpus, args.extra)
+    print(json.dumps(res, indent=2))
+
+
+def cmd_analyze(args: argparse.Namespace) -> None:
+    summary, md = analyze_fleet(Path(args.runs_dir))
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(md, encoding="utf-8")
+        out.with_suffix(".json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        print(f"Wrote fleet report -> {out}")
+    else:
+        print(md)
+
+
+def cmd_export_harbor(args: argparse.Namespace) -> None:
+    out = export_harbor_task(Path(args.run_dir), Path(args.out), allow_generator_edit=args.allow_generator_edit)
+    print(f"Exported Harbor task -> {out}")
+
+
+def main(argv: list[str] | None = None) -> None:
+    p = argparse.ArgumentParser(prog="gamegym", description="GameGym-Harness CLI")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sp_port = sub.add_parser("portfolio", help="Generate N maximally diverse skill-seeded YAML specs")
+    sp_port.add_argument("--n", type=int, default=100)
+    sp_port.add_argument("--seed", type=int, default=42)
+    sp_port.add_argument("--min-skills", type=int, default=3)
+    sp_port.add_argument("--max-skills", type=int, default=5)
+    sp_port.add_argument("--heldout-size", type=int, default=512)
+    sp_port.add_argument("--default-pool-size", type=int, default=12000)
+    sp_port.add_argument("--allow-generator-edit", type=_str2bool, default=True)
+    sp_port.add_argument("--out", required=True)
+    sp_port.set_defaults(func=cmd_portfolio)
+
+    sp_run = sub.add_parser("run", help="Run 1 stateless GameGym seed (Phase A -> B -> C)")
+    sp_run.add_argument("--seed", required=True, help="Local path or s3:// URI to seed_spec.yaml")
+    sp_run.add_argument("--out", required=True, help="Local run dir or s3:// output prefix")
+    sp_run.add_argument("--local-work-dir", default=None)
+    sp_run.add_argument("--scratch-dir", default=None, help="Fast ephemeral SCRATCH_DIR (auto-detects NVMe)")
+    sp_run.add_argument("--phase", choices=("a", "b", "c", "all"), default="all")
+    sp_run.add_argument("--allow-generator-edit", type=_str2bool, default=None)
+    sp_run.add_argument("--runner", default="litellm")
+    sp_run.add_argument("--phase-a-runner", default=None)
+    sp_run.add_argument("--phase-b-runner", default=None)
+    sp_run.add_argument("--model", default="anthropic/claude-sonnet-4-6")
+    sp_run.add_argument("--phase-a-model", default=None)
+    sp_run.add_argument("--phase-b-model", default=None)
+    sp_run.add_argument("--runner-cmd", default=None)
+    sp_run.add_argument("--auditor-model", default="none")
+    sp_run.add_argument("--puffer-bin", default=None)
+    sp_run.add_argument("--base-model", default=None)
+    sp_run.add_argument("--tokenizer", default=None)
+    sp_run.add_argument("--gpu", default=None)
+    sp_run.add_argument("--skip-gpu-calib", action="store_true")
+    sp_run.set_defaults(func=cmd_run)
+
+    sp_fleet = sub.add_parser("fleet", help="Drain a directory of seeds in parallel across local GPUs")
+    sp_fleet.add_argument("--seeds-dir", required=True)
+    sp_fleet.add_argument("--out", required=True)
+    sp_fleet.add_argument("--gpus", default="0")
+    sp_fleet.add_argument("extra", nargs=argparse.REMAINDER)
+    sp_fleet.set_defaults(func=cmd_fleet)
+
+    sp_an = sub.add_parser("analyze", help="Roll up sealed grades & self-interventions across runs")
+    sp_an.add_argument("--runs-dir", required=True)
+    sp_an.add_argument("--out", default=None)
+    sp_an.set_defaults(func=cmd_analyze)
+
+    sp_hb = sub.add_parser("export-harbor", help="Export a locked Phase A game as a Docker Harbor task")
+    sp_hb.add_argument("--run-dir", required=True)
+    sp_hb.add_argument("--out", required=True)
+    sp_hb.add_argument("--allow-generator-edit", type=_str2bool, default=True)
+    sp_hb.set_defaults(func=cmd_export_harbor)
+
+    args = p.parse_args(argv)
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()

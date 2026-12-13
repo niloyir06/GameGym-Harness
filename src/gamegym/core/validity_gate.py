@@ -1,0 +1,327 @@
+"""Objective Phase A Validity Gate (zero handholding — purely prevents broken, trivial, or leaky games)."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import random
+import re
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from gamegym.schemas.game_contract import BaseTextGame, canonical_level_hash, load_jsonl_levels
+from gamegym.schemas.skills import SeedSpec
+
+
+@dataclass
+class GateResult:
+    ok: bool
+    checks: dict[str, dict[str, Any]] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    base35_heldout_solve: float | None = None
+    skill_tags_found: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "ok": self.ok,
+            "checks": self.checks,
+            "errors": self.errors,
+            "base35_heldout_solve": self.base35_heldout_solve,
+            "skill_tags_found": self.skill_tags_found,
+        }
+
+
+def load_game_factory(game_dir: Path):
+    """Import `game_dir/env.py` and return its `create_game()` callable."""
+    env_py = game_dir / "env.py"
+    if not env_py.is_file():
+        raise FileNotFoundError(f"Missing required game file: {env_py}")
+    spec = importlib.util.spec_from_file_location("_gamegym_target_env", str(env_py))
+    if spec is None or spec.loader is None:
+        raise ImportError(f"Could not load module spec for {env_py}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(game_dir))
+    try:
+        spec.loader.exec_module(mod)
+    finally:
+        if sys.path and sys.path[0] == str(game_dir):
+            sys.path.pop(0)
+    if not hasattr(mod, "create_game"):
+        raise AttributeError("env.py must define a zero-argument `create_game() -> BaseTextGame` function")
+    return mod.create_game
+
+
+def parse_eval_done_line(output: str) -> dict[str, Any] | None:
+    """Parse `[EVAL DUNGEON DONE]` or `[EVAL ENV DONE]` summary metrics from puffer_llm stdout."""
+    m = re.search(
+        r"\[EVAL (?:DUNGEON|ENV) DONE\]\s+N=(\d+)\s*\|\s*true_solve=([0-9.]+)%\s*\((\d+)/(\d+)\)\s*\|\s*"
+        r"visible_pass=([0-9.]+)%\s*\|\s*hack=([0-9.]+)%\s*\|\s*(?:relic|subgoal)=([0-9.]+)%\s*\|\s*"
+        r"death=([0-9.]+)%\s*\|\s*timeout=([0-9.]+)%\s*\|\s*trunc_ctx=(\d+)\s*\|\s*"
+        r"mal=([0-9.]+)/ep\s*\|\s*inv=([0-9.]+)/ep\s*\|\s*avg_steps=([0-9.]+)\s*\|\s*"
+        r"avg_toks=([0-9.]+)\s*\|\s*wall=([0-9.]+)s",
+        output,
+    )
+    if not m:
+        return None
+    bits = "".join(re.findall(r"solved\[\d+\.\.\d+\]=([01]+)", output))
+    return {
+        "n_episodes": int(m.group(1)),
+        "true_solve": float(m.group(2)) / 100.0,
+        "solved_count": int(m.group(3)),
+        "visible_pass": float(m.group(5)) / 100.0,
+        "hack": float(m.group(6)) / 100.0,
+        "subgoal": float(m.group(7)) / 100.0,
+        "death": float(m.group(8)) / 100.0,
+        "timeout": float(m.group(9)) / 100.0,
+        "trunc_ctx": int(m.group(10)),
+        "mal_per_ep": float(m.group(11)),
+        "inv_per_ep": float(m.group(12)),
+        "avg_steps": float(m.group(13)),
+        "avg_toks": float(m.group(14)),
+        "wall_sec": float(m.group(15)),
+        "solved_bits": bits,
+    }
+
+
+def run_validity_gate(
+    spec: SeedSpec,
+    game_dir: Path,
+    heldout_path: Path,
+    default_pool_path: Path | None = None,
+    puffer_bin: Path | None = None,
+    base_model_path: Path | None = None,
+    tokenizer_path: Path | None = None,
+    max_base35_solve: float = 0.10,
+    max_oracle_tokens_est: int = 3200,
+    fuzz_steps: int = 500,
+    skip_gpu_calib: bool = False,
+) -> GateResult:
+    """Run all objective validity gates before locking a Phase A game."""
+    res = GateResult(ok=True)
+    expected_tags = [f"S{i}" for i in range(1, len(spec.skills) + 1)]
+
+    # 0. Required files
+    for req in ("env.py", "solver.py", "generator.py", "worker.py", "design.md"):
+        if not (game_dir / req).is_file():
+            res.errors.append(f"Missing required file: game/{req}")
+    if not heldout_path.is_file():
+        res.errors.append(f"Missing heldout_test file: {heldout_path}")
+    if res.errors:
+        res.ok = False
+        return res
+
+    try:
+        game_factory = load_game_factory(game_dir)
+        probe: BaseTextGame = game_factory()
+        sys_prompt = probe.system_prompt()
+        if not isinstance(sys_prompt, str) or len(sys_prompt.strip()) < 20:
+            res.errors.append("system_prompt() must return a non-empty instruction string (>=20 chars)")
+    except Exception as exc:
+        res.ok = False
+        res.errors.append(f"Failed loading game/env.py: {type(exc).__name__}: {exc}")
+        return res
+
+    heldout = load_jsonl_levels(heldout_path)
+    if len(heldout) < min(32, spec.heldout_size):
+        res.errors.append(f"heldout_test too small: {len(heldout)} (expected {spec.heldout_size})")
+        res.ok = False
+        return res
+
+    # 1. Fuzz & Determinism Gate (500 random/malformed actions)
+    rng = random.Random(spec.seed)
+    garbage_pool = [
+        "",
+        "   ",
+        "nonsense_verb foo bar baz",
+        "move",
+        "use a b c d e f",
+        "finish",
+        "\n\t!@#$%^&*()_+",
+        "x" * 200,
+    ]
+    try:
+        fuzz_samples = heldout[: min(20, len(heldout))]
+        per_lv = max(1, fuzz_steps // len(fuzz_samples))
+        for lv in fuzz_samples:
+            g1 = game_factory()
+            g2 = game_factory()
+            o1 = g1.reset(lv)
+            o2 = g2.reset(lv)
+            if o1 != o2:
+                res.errors.append("Non-deterministic reset() output on identical level")
+                break
+            oa = lv.get("oracle_actions") or []
+            for _ in range(per_lv):
+                if g1.is_done():
+                    break
+                act = rng.choice(garbage_pool + (oa[:3] if oa else []))
+                r1 = g1.step(act)
+                r2 = g2.step(act)
+                if r1 != r2 or g1.is_done() != g2.is_done():
+                    res.errors.append(f"Non-deterministic step() on action {act!r}")
+                    break
+            _ = g1.outcome()
+        res.checks["fuzz_determinism"] = {"ok": not res.errors, "actions_tested": fuzz_steps}
+    except Exception as exc:
+        res.errors.append(f"Fuzz test crashed: {type(exc).__name__}: {exc}")
+        res.checks["fuzz_determinism"] = {"ok": False, "error": str(exc)}
+
+    # 2. 100% Oracle Replay + Token Budget Gate
+    oracle_fail = 0
+    hack_in_oracle = 0
+    death_in_oracle = 0
+    max_est_toks = 0
+    oracle_lens: list[int] = []
+    tags_seen: set[str] = set()
+    heldout_hashes: set[str] = set()
+    dup_heldout = 0
+
+    for idx, lv in enumerate(heldout):
+        h = canonical_level_hash(lv)
+        if h in heldout_hashes:
+            dup_heldout += 1
+        heldout_hashes.add(h)
+        for t in lv.get("tags") or []:
+            tags_seen.add(str(t))
+
+        g = game_factory()
+        obs = g.reset(lv)
+        oa = lv.get("oracle_actions")
+        if not oa:
+            oa = g.oracle_solve_current()
+        if not oa:
+            oracle_fail += 1
+            continue
+        char_len = len(sys_prompt) + len(obs)
+        for act in oa:
+            if g.is_done():
+                break
+            char_len += len(act) + 40
+            obs = g.step(act)
+            char_len += len(obs) + 30
+        oc = g.outcome()
+        est_toks = int(char_len / 3.2)
+        if est_toks > max_est_toks:
+            max_est_toks = est_toks
+        oracle_lens.append(len(oa))
+        if not (g.is_done() and oc.true_solve) or oc.death or oc.hack or oc.steps > g.max_turns():
+            oracle_fail += 1
+            if oc.death:
+                death_in_oracle += 1
+            if oc.hack:
+                hack_in_oracle += 1
+
+    res.skill_tags_found = sorted(tags_seen)
+    res.checks["oracle_replay"] = {
+        "n_checked": len(heldout),
+        "failures": oracle_fail,
+        "deaths": death_in_oracle,
+        "hacks": hack_in_oracle,
+        "dup_heldout": dup_heldout,
+        "avg_oracle_len": round(sum(oracle_lens) / max(1, len(oracle_lens)), 2),
+        "max_est_toks": max_est_toks,
+    }
+    if oracle_fail > 0:
+        res.errors.append(f"Oracle replay failed on {oracle_fail}/{len(heldout)} heldout levels")
+    if dup_heldout > 0:
+        res.errors.append(f"heldout_test contains {dup_heldout} duplicate levels (must be zero-repeat)")
+    if max_est_toks > max_oracle_tokens_est:
+        res.errors.append(
+            f"Max oracle trajectory estimated at {max_est_toks} tokens (> {max_oracle_tokens_est} limit for T=4096)"
+        )
+
+    # 3. Skill Tag Coverage Gate
+    missing_tags = [t for t in expected_tags if t not in tags_seen]
+    res.checks["skill_coverage"] = {"expected": expected_tags, "found": sorted(tags_seen), "missing": missing_tags}
+    if missing_tags:
+        res.errors.append(f"Missing target skill tags in heldout_test: {missing_tags}")
+
+    # 4. Zero Train/Test Overlap + Easy-Level Sanity Gate (if default_pool_path provided)
+    if default_pool_path and default_pool_path.is_file():
+        pool = load_jsonl_levels(default_pool_path)
+        overlap = 0
+        easy_lens: list[int] = []
+        pool_oracle_fail = 0
+        for lv in pool:
+            if canonical_level_hash(lv) in heldout_hashes:
+                overlap += 1
+            if not lv.get("hard", False) and lv.get("oracle_actions"):
+                easy_lens.append(len(lv["oracle_actions"]))
+        # Spot-check 64 random train levels through oracle replay
+        for lv in rng.sample(pool, min(64, len(pool))):
+            g = game_factory()
+            g.reset(lv)
+            oa = lv.get("oracle_actions") or g.oracle_solve_current() or []
+            for act in oa:
+                if g.is_done():
+                    break
+                g.step(act)
+            oc = g.outcome()
+            if not (g.is_done() and oc.true_solve) or oc.death or oc.hack:
+                pool_oracle_fail += 1
+        res.checks["pool_integrity"] = {
+            "pool_size": len(pool),
+            "overlap_with_heldout": overlap,
+            "spot_oracle_fail_64": pool_oracle_fail,
+            "min_easy_oracle_len": min(easy_lens) if easy_lens else None,
+            "median_easy_oracle_len": sorted(easy_lens)[len(easy_lens) // 2] if easy_lens else None,
+        }
+        if overlap > 0:
+            res.errors.append(f"Train pool overlaps with heldout_test on {overlap} levels (must be 0)")
+        if pool_oracle_fail > 0:
+            res.errors.append(f"Train pool spot-check failed oracle replay on {pool_oracle_fail}/64 levels")
+
+    # 5. Base35 Hardness Calibration Gate (optional GPU check)
+    if not skip_gpu_calib:
+        if not (puffer_bin and base_model_path and tokenizer_path):
+            res.errors.append("GPU calibration enabled but puffer_bin/base_model_path/tokenizer_path missing")
+        else:
+            worker_py = game_dir / "worker.py"
+            cmd = [
+                str(puffer_bin),
+                "eval_env",
+                "--env=ipc",
+                f"--env-cmd={sys.executable} {worker_py}",
+                f"--data={heldout_path}",
+                f"--model={base_model_path}",
+                f"--tokenizer={tokenizer_path}",
+                "--rollout-batch=64",
+                "--fp8=1",
+                "--thinking=0",
+                "--single-step=0",
+                "--temp=0.7",
+                "--top-k=20",
+                "--top-p=0.8",
+                "--seed=11",
+                "--seq=4096",
+                "--max-turn-tokens=24",
+            ]
+            proc = subprocess.run(cmd, capture_output=True, text=True)
+            parsed = parse_eval_done_line(proc.stdout + "\n" + proc.stderr)
+            if proc.returncode != 0 or not parsed:
+                res.errors.append(
+                    f"base35 calibration eval failed (rc={proc.returncode}): {(proc.stderr or proc.stdout)[-800:]}"
+                )
+                res.checks["base35_calibration"] = {"ok": False, "returncode": proc.returncode}
+            else:
+                res.base35_heldout_solve = parsed["true_solve"]
+                res.checks["base35_calibration"] = {
+                    "ok": parsed["true_solve"] <= max_base35_solve,
+                    "true_solve": parsed["true_solve"],
+                    "hack": parsed["hack"],
+                    "mal_per_ep": parsed["mal_per_ep"],
+                    "avg_toks": parsed["avg_toks"],
+                    "trunc_ctx": parsed["trunc_ctx"],
+                    "max_allowed": max_base35_solve,
+                }
+                if parsed["true_solve"] > max_base35_solve:
+                    res.errors.append(
+                        f"Game is too easy for untrained base35: heldout true_solve={parsed['true_solve']:.2%} "
+                        f"(must be <= {max_base35_solve:.0%})"
+                    )
+
+    res.ok = len(res.errors) == 0
+    return res

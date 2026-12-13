@@ -1,0 +1,23 @@
+# Python / packaging
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+dist/
+build/
+
+# Compiled C++/CUDA binaries & model weights
+puffer_llm/puffer_llm
+*.pufllm
+*.pufckpt
+*.pufdata
+*.puftok
+*.so
+
+# Local runs, seeds & secrets
+pilot_runs/
+runs/
+seeds/
+.env
+.env.*
