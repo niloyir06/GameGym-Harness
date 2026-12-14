@@ -227,7 +227,8 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 def cmd_fleet(args: argparse.Namespace) -> None:
     gpus = [g.strip() for g in args.gpus.split(",") if g.strip()]
-    res = launch_local_fleet(Path(args.seeds_dir), Path(args.out), gpus, args.extra, max_retries=args.retries)
+    extra = args.extra[1:] if args.extra and args.extra[0] == "--" else args.extra
+    res = launch_local_fleet(Path(args.seeds_dir), Path(args.out), gpus, extra, max_retries=args.retries)
     print(json.dumps(res, indent=2))
 
 
