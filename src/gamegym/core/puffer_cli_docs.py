@@ -62,7 +62,9 @@ This workspace provides the compiled `./puffer_llm` CUDA trainer/evaluator and a
 ---
 
 ## 3. Optional Supervised Fine-Tuning (`sft`)
-`puffer_llm sft` accepts `.pufdata` v2 binary shards. Use `gamegym.core.pufdata_writer.write_pufdata_v2(..., tokenizer_path=os.environ["TOKENIZER"])` (and `read_puftok_header(os.environ["TOKENIZER"])` to inspect exact `pad_id`, `eos_id`, and special token IDs for the active model):
+`puffer_llm sft` accepts `.pufdata` v2 binary shards. `gamegym.core.pufdata_writer` provides:
+- `load_puftok(os.environ["TOKENIZER"])` -> `tok.encode(text, parse_special=True)` / `tok.decode(ids)` / `tok.eos_id`, `tok.pad_id`, `tok.im_start_id`, `tok.im_end_id` (pure-Python `.puftok` encoder matching `puffer_llm` bit-for-bit, no HF files needed)
+- `write_pufdata_v2(out_path, [(token_ids, token_masks), ...], seq_len=4096, tokenizer_path=os.environ["TOKENIZER"])`
 ```bash
 "$PUFFER_BIN" sft \\
   --model="$BASE_MODEL" \\

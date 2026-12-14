@@ -794,3 +794,32 @@ def test_analyze_fleet_filters_unaudited_and_scratch_cleanup(tmp_path: Path):
     (sc / "dev.jsonl").write_text("{}\n", encoding="utf-8")
     removed = cleanup_scratch_dir(sc, preserve_paths=(keep_model,))
     assert removed == 2 and keep_model.is_file() and not (sc / "tmp1.pufckpt").exists()
+
+
+def test_puftok_bpe_encode_decode_roundtrip(tmp_path: Path):
+    from gamegym.core.pufdata_writer import PUFTOK_MAGIC, PufTokenizer
+
+    # Build a synthetic valid .puftok with 256 byte tokens + 1 merged token ('ab' -> 256) + 1 special ('<|im_start|>' -> 257)
+    vocab_bytes = [bytes([b]) for b in range(256)] + [b"ab", b"<|im_start|>"]
+    tok_off = [0]
+    tok_blob = bytearray()
+    for vb in vocab_bytes:
+        tok_blob.extend(vb)
+        tok_off.append(len(tok_blob))
+    sp_str = b"<|im_start|>"
+    hdr = struct.pack(
+        "<2I12i",
+        PUFTOK_MAGIC, 1, len(vocab_bytes), 1, 1, len(tok_blob), len(sp_str), 1,
+        257, 0, 257, 257, -1, -1,
+    )
+    byte_to_id = struct.pack("<256i", *range(256))
+    tok_off_b = struct.pack(f"<{len(tok_off)}i", *tok_off)
+    sp_entry = struct.pack("<3i", 257, 0, len(sp_str))
+    merge_entry = struct.pack("<3i", ord("a"), ord("b"), 256)
+    p = tmp_path / "mini.puftok"
+    p.write_bytes(hdr + byte_to_id + tok_off_b + bytes(tok_blob) + sp_entry + sp_str + merge_entry)
+
+    tok = PufTokenizer(p)
+    ids = tok.encode("<|im_start|>ab c12")
+    assert ids[0] == 257 and ids[1] == 256
+    assert tok.decode(ids) == "<|im_start|>ab c12"
