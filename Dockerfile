@@ -10,7 +10,6 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip python3-venv git curl ca-certificates build-essential gnupg \
-    libnccl2 libnccl-dev \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli \
@@ -21,11 +20,13 @@ RUN pip3 install --no-cache-dir --break-system-packages uv
 
 WORKDIR /opt/gamegym
 
-# 1. Compile vendored puffer_llm C++/CUDA trainer & bundle puffer_transformer (cached across Python edits!)
+# 1. Compile vendored puffer_llm C++/CUDA trainer first (cached across Python-only edits!)
 COPY puffer_llm /opt/gamegym/puffer_llm
-COPY puffer_transformer /opt/gamegym/puffer_transformer
 ARG LLM_ARCH=sm_89
 RUN cd /opt/gamegym/puffer_llm && bash build_llm.sh --arch=${LLM_ARCH}
+
+# 2. Bundle puffer_transformer (libnccl2 + libnccl-dev are pre-installed in cuda:12.6-devel)
+COPY puffer_transformer /opt/gamegym/puffer_transformer
 
 # 2. Install Python dependencies before copying src/ (cached across Python-only edits!)
 COPY pyproject.toml README.md /opt/gamegym/
