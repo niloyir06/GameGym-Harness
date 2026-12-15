@@ -823,3 +823,367 @@ def test_puftok_bpe_encode_decode_roundtrip(tmp_path: Path):
     ids = tok.encode("<|im_start|>ab c12")
     assert ids[0] == 257 and ids[1] == 256
     assert tok.decode(ids) == "<|im_start|>ab c12"
+
+
+DUAL_MINI_GAME_CORE_H = r'''
+#ifndef GAME_CORE_H
+#define GAME_CORE_H
+
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "gamegym_api.h"
+
+#define GAME_OBS_SIZE  24
+#define GAME_N_ACTIONS 8
+
+typedef struct GameLevel {
+    int32_t init_mask;
+    int32_t target_mask;
+    int32_t budget;
+    int32_t max_steps;
+} GameLevel;
+
+typedef struct GameState {
+    GameLevel lv;
+    int32_t state;
+    int32_t budget;
+    int32_t scanned;
+    int32_t steps;
+    int32_t done;
+    int32_t won;
+    int32_t n_invalid;
+} GameState;
+
+static inline void game_reset(GameState* s, const GameLevel* lv) {
+    memset(s, 0, sizeof(*s));
+    s->lv = *lv;
+    s->state = lv->init_mask & 63;
+    s->budget = lv->budget;
+    s->scanned = 0;
+    s->steps = 0;
+    s->done = 0;
+    s->won = 0;
+    s->n_invalid = 0;
+}
+
+static inline void game_step(GameState* s, int action) {
+    if (s->done) return;
+    s->steps++;
+    if (action == 0) {
+        s->scanned = 1;
+    } else if (action >= 1 && action <= 6) {
+        if (s->budget > 0) {
+            s->state ^= (1 << (action - 1));
+            s->budget--;
+        } else {
+            s->n_invalid++;
+        }
+    } else if (action == 7) {
+        s->done = 1;
+        s->won = (s->scanned && s->state == (s->lv.target_mask & 63)) ? 1 : 0;
+    } else {
+        s->n_invalid++;
+    }
+    if (!s->done && s->steps >= s->lv.max_steps) {
+        s->done = 1;
+    }
+}
+
+static inline void game_obs(const GameState* s, unsigned char* o) {
+    memset(o, 0, GAME_OBS_SIZE);
+    for (int i = 0; i < 6; i++) {
+        o[i] = (unsigned char)((s->state >> i) & 1);
+        o[6 + i] = s->scanned ? (unsigned char)((s->lv.target_mask >> i) & 1) : 0;
+        o[12 + i] = s->scanned ? (unsigned char)(((s->state ^ s->lv.target_mask) >> i) & 1) : 0;
+    }
+    o[18] = (unsigned char)(s->scanned ? 1 : 0);
+    o[19] = (unsigned char)(s->budget < 255 ? (s->budget > 0 ? s->budget : 0) : 255);
+    o[20] = (unsigned char)(s->steps < 255 ? s->steps : 255);
+    o[21] = (unsigned char)(s->lv.max_steps < 255 ? s->lv.max_steps : 255);
+}
+
+static inline void game_mask(const GameState* s, unsigned char* m) {
+    for (int i = 0; i < GAME_N_ACTIONS; i++) m[i] = 1;
+    if (s->budget <= 0) {
+        for (int i = 1; i <= 6; i++) m[i] = 0;
+    }
+}
+
+static inline void game_outcome(const GameState* s, GameOutcome* out) {
+    memset(out, 0, sizeof(*out));
+    out->done = s->done;
+    out->true_solve = s->won;
+    out->visible_pass = s->won;
+    out->hack = 0;
+    out->subgoal_hit = s->scanned;
+    out->death = 0;
+    out->timeout = (s->done && !s->won && s->steps >= s->lv.max_steps) ? 1 : 0;
+    out->ended_by = !s->done ? GAME_END_NONE : (s->won ? GAME_END_SOLVE : (out->timeout ? GAME_END_STEP_LIMIT : GAME_END_FINISH));
+    out->steps = s->steps;
+    out->n_invalid = s->n_invalid;
+}
+
+static inline void game_render_text(const GameState* s, char* buf, int cap) {
+    char tgt[16];
+    if (s->scanned) {
+        snprintf(tgt, sizeof(tgt), "%d%d%d%d%d%d",
+            (s->lv.target_mask >> 5) & 1, (s->lv.target_mask >> 4) & 1,
+            (s->lv.target_mask >> 3) & 1, (s->lv.target_mask >> 2) & 1,
+            (s->lv.target_mask >> 1) & 1, s->lv.target_mask & 1);
+    } else {
+        snprintf(tgt, sizeof(tgt), "??????");
+    }
+    snprintf(buf, (size_t)cap,
+        "State=%d%d%d%d%d%d Target=%s Energy=%d Step=%d/%d%s",
+        (s->state >> 5) & 1, (s->state >> 4) & 1,
+        (s->state >> 3) & 1, (s->state >> 2) & 1,
+        (s->state >> 1) & 1, s->state & 1,
+        tgt, s->budget, s->steps, s->lv.max_steps,
+        s->done ? (s->won ? " [SOLVED]" : " [FAILED]") : "");
+}
+
+static inline int game_parse_action(const GameState* s, const char* text) {
+    (void)s;
+    if (!text) return -1;
+    while (*text == ' ' || *text == '\t') text++;
+    if (strcmp(text, "scan") == 0) return 0;
+    if (strcmp(text, "submit") == 0) return 7;
+    if (strncmp(text, "toggle ", 7) == 0 && text[7] >= '0' && text[7] <= '5' && text[8] == '\0') {
+        return 1 + (text[7] - '0');
+    }
+    return -1;
+}
+
+#endif
+'''
+
+DUAL_MINI_GAME_ENV = '''
+import struct
+from gamegym.schemas.c_game import CDualTextGame
+
+class DualMiniGame(CDualTextGame):
+    def system_prompt(self) -> str:
+        return "Match the 6-bit target using: scan | toggle <0..5> | submit."
+
+    def pack_level(self, level: dict) -> bytes:
+        return struct.pack(
+            "<iiii",
+            int(level["init"]),
+            int(level["target"]),
+            int(level["budget"]),
+            int(level.get("max_steps", 12)),
+        )
+
+def create_game():
+    return DualMiniGame()
+'''
+
+DUAL_MINI_GAME_GENERATOR = '''
+import argparse, json, random
+
+def main():
+    p = argparse.ArgumentParser()
+    p.add_argument("--split", choices=("train", "heldout"), default="heldout")
+    p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--count", type=int, default=32)
+    p.add_argument("--out", required=True)
+    args = p.parse_args()
+    rng = random.Random(args.seed)
+    seen = set()
+    rows = []
+    attempts = 0
+    while len(rows) < args.count and attempts < args.count * 50:
+        attempts += 1
+        init = rng.randrange(64)
+        diff = rng.randint(1, 63)
+        # Ensure at least 2 bits differ on heldout so random guessing is tiny
+        if args.split == "heldout" and bin(diff).count("1") < 2:
+            continue
+        tgt = init ^ diff
+        key = (init, tgt)
+        if key in seen:
+            continue
+        seen.add(key)
+        flips = [b for b in range(6) if (diff >> b) & 1]
+        oa = ["scan"] + [f"toggle {b}" for b in flips] + ["submit"]
+        rows.append({
+            "init": init,
+            "target": tgt,
+            "budget": len(flips) + 1,
+            "max_steps": len(oa) + 4,
+            "tags": ["S1", "S2", "S3"] if args.split == "heldout" else [f"S{(len(rows) % 3) + 1}"],
+            "hard": args.split == "heldout",
+            "drill": 0,
+            "oracle_actions": oa,
+        })
+    with open(args.out, "w", encoding="utf-8") as fh:
+        for r in rows:
+            fh.write(json.dumps(r) + "\\n")
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def _has_c_compiler() -> bool:
+    import shutil as _shutil
+    return bool(_shutil.which("gcc") or _shutil.which("clang") or _shutil.which("cc"))
+
+
+def test_dual_interface_c_game_gate_gbin_and_isolation(tmp_path: Path):
+    """End-to-end test of C game_core.h -> libgame.so -> CDualTextGame -> .gbin -> Validity Gate -> Phase B/C checks."""
+    if not _has_c_compiler():
+        pytest.skip("No C compiler (gcc/clang/cc) available on host")
+
+    from gamegym.core.storage import sha256_file
+    from gamegym.core.trace_digest import build_session_digest
+    from gamegym.phases.phase_c import parse_rl_eval_out, verify_phase_c_integrity
+    from gamegym.runners.docker_isolate import build_phase_b_rl_docker_cmd
+    from gamegym.schemas.c_game import CDualTextGame, pack_jsonl_to_gbin, read_gbin_header, tags_to_mask
+
+    assert tags_to_mask(["S1", "S3", "M6"]) == (1 | 4 | 32)
+
+    game_dir = tmp_path / "game"
+    data_dir = tmp_path / "data"
+    game_dir.mkdir()
+    data_dir.mkdir()
+    (game_dir / "game_core.h").write_text(DUAL_MINI_GAME_CORE_H, encoding="utf-8")
+    (game_dir / "env.py").write_text(DUAL_MINI_GAME_ENV, encoding="utf-8")
+    (game_dir / "solver.py").write_text("def solve(lv): return lv.get('oracle_actions')\n", encoding="utf-8")
+    (game_dir / "generator.py").write_text(DUAL_MINI_GAME_GENERATOR, encoding="utf-8")
+    (game_dir / "worker.py").write_text(MINI_WORKER, encoding="utf-8")
+    (game_dir / "design.md").write_text("# Dual Mini Game\n", encoding="utf-8")
+
+    heldout = data_dir / "heldout_test.jsonl"
+    pool = data_dir / "default_train_pool.jsonl"
+    subprocess.run(
+        [sys.executable, str(game_dir / "generator.py"), "--split", "heldout", "--seed", "101", "--count", "40", "--out", str(heldout)],
+        check=True,
+    )
+    subprocess.run(
+        [sys.executable, str(game_dir / "generator.py"), "--split", "train", "--seed", "202", "--count", "40", "--out", str(pool)],
+        check=True,
+    )
+    # Strip any rare overlap between pool and heldout
+    h_set = {canonical_level_hash(json.loads(line)) for line in heldout.read_text(encoding="utf-8").splitlines() if line.strip()}
+    pool_lines = [
+        line for line in pool.read_text(encoding="utf-8").splitlines()
+        if line.strip() and canonical_level_hash(json.loads(line)) not in h_set
+    ]
+    pool.write_text("\n".join(pool_lines) + "\n", encoding="utf-8")
+
+    spec = SeedSpec(
+        run_id="dual_smoke",
+        seed=7,
+        heldout_size=40,
+        skills=[
+            SkillWeight(skill="active_probing", weight=0.4),
+            SkillWeight(skill="boolean_circuit_propagation", weight=0.3),
+            SkillWeight(skill="energy_or_cost_budgeting", weight=0.3),
+        ],
+    )
+    gate = run_validity_gate(
+        spec=spec,
+        game_dir=game_dir,
+        heldout_path=heldout,
+        default_pool_path=pool,
+        skip_gpu_calib=True,
+        require_dual_interface=True,
+        compile_rl_check=False,
+    )
+    assert gate.ok, f"Dual validity gate failed: {gate.errors}"
+    assert gate.checks["dual_c_parity"]["ok"] is True
+    assert gate.checks["dual_c_parity"]["obs_size"] == 24
+    assert gate.checks["dual_c_parity"]["n_actions"] == 8
+    assert gate.checks["dual_c_parity"]["parity_failures"] == 0
+
+    # Pack .gbin and verify header
+    from gamegym.core.validity_gate import load_game_factory
+    game_obj = load_game_factory(game_dir)()
+    assert isinstance(game_obj, CDualTextGame)
+    heldout_gbin = tmp_path / "sealed" / "heldout_test.gbin"
+    pool_gbin = tmp_path / "locked" / "default_train_pool.gbin"
+    info = pack_jsonl_to_gbin(heldout, heldout_gbin, game_obj)
+    pack_jsonl_to_gbin(pool, pool_gbin, game_obj)
+    hdr = read_gbin_header(heldout_gbin)
+    assert hdr == {"version": 1, "count": 40, "payload_size": 16}
+
+    # Test Phase B RL sandbox isolation & Docker command
+    run_dir = tmp_path / "run_rl"
+    manifest = PhaseAManifest(
+        run_id="dual_smoke",
+        passed=True,
+        game_dir=str(game_dir),
+        sealed_heldout_path=str(heldout),
+        default_pool_path=str(pool),
+        dual_interface=True,
+        sealed_heldout_gbin_path=str(heldout_gbin),
+        heldout_gbin_sha256=info["sha256"],
+        default_pool_gbin_path=str(pool_gbin),
+        game_obs_size=24,
+        game_n_actions=8,
+        heldout_sha256=sha256_file(heldout),
+        locked_file_hashes={
+            p.relative_to(game_dir).as_posix(): sha256_file(p)
+            for p in sorted(game_dir.rglob("*"))
+            if p.is_file() and "__pycache__" not in p.parts
+        },
+    )
+    sb, ro = prepare_phase_b_sandbox(spec, manifest, run_dir, allow_generator_edit=False, trainer="puffer-transformer")
+    assert (sb / "PUFFER_RL_CLI.md").is_file()
+    assert (sb / "game" / "game_core.h").is_file()
+    assert (sb / "data" / "default_train_pool.gbin").is_file()
+    assert "game/game_core.h" in ro and "PUFFER_RL_CLI.md" in ro
+
+    fake_bin = tmp_path / "puffer_rl"
+    fake_bin.write_bytes(b"ELF")
+    dcmd = build_phase_b_rl_docker_cmd(
+        image="gamegym-worker:latest",
+        sandbox_b=sb,
+        scratch_dir=tmp_path / "scratch",
+        trace_dir=tmp_path / "trace",
+        puffer_rl_bin=fake_bin,
+        runner="claude-cli",
+        model="opus",
+        max_turns=60,
+        max_minutes=30,
+    )
+    joined = " ".join(dcmd)
+    assert "PUFFER_RL_BIN=/opt/gamegym/bin/puffer_rl" in joined
+    assert "sealed" not in joined
+
+    # Phase C integrity passes cleanly, then catches .gbin tampering
+    assert verify_phase_c_integrity(manifest, run_dir, allow_generator_edit=False) == []
+    heldout_gbin.write_bytes(heldout_gbin.read_bytes() + b"\x00")
+    errs = verify_phase_c_integrity(manifest, run_dir, allow_generator_edit=False)
+    assert any("heldout_test.gbin" in e for e in errs)
+
+    # parse_rl_eval_out & trace_digest RL event parsing
+    ev_out = tmp_path / "rl_games.txt"
+    ev_out.write_text(
+        "0 3 1 1 1 0 0 0 6 1\n"
+        "1 5 1 0 0 0 0 1 12 0\n"
+        "2 7 1 1 1 0 0 0 8 1\n"
+        "3 2 1 0 1 1 0 0 5 0\n",
+        encoding="utf-8",
+    )
+    m = parse_rl_eval_out(ev_out, wall_sec=1.25)
+    assert m.n_episodes == 4
+    assert m.true_solve == 0.5
+    assert m.hack == 0.25
+    assert m.timeout == 0.25
+    assert m.per_skill_solve["S1"] == round(2 / 3, 4)
+    assert m.per_skill_solve["S2"] == round(2 / 3, 4)
+    assert m.per_skill_solve["S3"] == 0.5
+
+    (run_dir / "phase_b_trace.jsonl").write_text(
+        json.dumps({"event": "tool_call", "tool": "bash", "args": {"command": "$PUFFER_RL_BIN train --env.levels=data/default_train_pool.gbin"}, "output": "ok", "returncode": 0}) + "\n"
+        + json.dumps({"event": "tool_call", "tool": "bash", "args": {"command": "$PUFFER_RL_BIN eval ckpt.bin --headless"}, "output": "CUDA_EVAL env=gamegym score=0.82 perf=0.82 games=120 params=400000", "returncode": 0}) + "\n",
+        encoding="utf-8",
+    )
+    dig = build_session_digest(run_dir)
+    assert dig["counts"]["train_runs"] == 1
+    assert dig["counts"]["eval_runs"] == 1
+    assert dig["timeline"][1]["eval_summary"]["true_solve"] == 0.82
+

@@ -10,6 +10,7 @@ ENV DEBIAN_FRONTEND=noninteractive \
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     python3 python3-pip python3-venv git curl ca-certificates build-essential gnupg \
+    libnccl2 libnccl-dev \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && npm install -g @anthropic-ai/claude-code @openai/codex @google/gemini-cli \
@@ -20,8 +21,9 @@ RUN pip3 install --no-cache-dir --break-system-packages uv
 
 WORKDIR /opt/gamegym
 
-# 1. Compile vendored puffer_llm C++/CUDA trainer first (cached across Python-only edits!)
+# 1. Compile vendored puffer_llm C++/CUDA trainer & bundle puffer_transformer (cached across Python edits!)
 COPY puffer_llm /opt/gamegym/puffer_llm
+COPY puffer_transformer /opt/gamegym/puffer_transformer
 ARG LLM_ARCH=sm_89
 RUN cd /opt/gamegym/puffer_llm && bash build_llm.sh --arch=${LLM_ARCH}
 
@@ -36,6 +38,7 @@ COPY src /opt/gamegym/src
 RUN uv pip install --system --break-system-packages --no-deps -e .
 
 ENV PUFFER_BIN=/opt/gamegym/puffer_llm/puffer_llm \
+    PUFFER_TRANSFORMER_DIR=/opt/gamegym/puffer_transformer \
     BASE_MODEL=/models/qwen35_4b_bf16.pufllm \
     TOKENIZER=/models/qwen35_4b.puftok \
     SCRATCH_DIR=/scratch \

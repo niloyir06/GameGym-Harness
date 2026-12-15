@@ -255,6 +255,100 @@ def run_phase_b_in_docker(
     )
 
 
+def build_phase_b_rl_docker_cmd(
+    image: str,
+    sandbox_b: Path,
+    scratch_dir: Path,
+    trace_dir: Path,
+    puffer_rl_bin: Path,
+    runner: str,
+    model: str | None,
+    max_turns: int,
+    max_minutes: int,
+    trace_filename: str = "phase_b_trace.jsonl",
+    custom_cmd: str | None = None,
+    gpu_id: str | None = None,
+    container_name: str | None = None,
+    extra_env_vars: Iterable[str] = API_KEY_ENV_VARS,
+) -> list[str]:
+    """Construct a strict `docker run` command for Phase B RL Transformer training (ZERO mount of `sealed/` or `sandbox_a/`)."""
+    inner = [
+        "run-isolated-agent",
+        "--sandbox", "/workspace",
+        "--trace", f"/trace_out/{trace_filename}",
+        "--runner", runner,
+        "--max-turns", str(max_turns),
+        "--max-minutes", str(max_minutes),
+    ]
+    if model:
+        inner.extend(["--model", model])
+    if custom_cmd:
+        inner.extend(["--runner-cmd", custom_cmd])
+    return _base_docker_cmd(
+        image=image,
+        mounts=[
+            f"{sandbox_b.resolve()}:/workspace",
+            f"{scratch_dir.resolve()}:/scratch",
+            f"{trace_dir.resolve()}:/trace_out",
+            f"{puffer_rl_bin.resolve()}:/opt/gamegym/bin/puffer_rl:ro",
+        ],
+        env_map={
+            "SCRATCH_DIR": "/scratch",
+            "PUFFER_RL_BIN": "/opt/gamegym/bin/puffer_rl",
+            "PUFFER_CONFIG_DIR": "/opt/gamegym/puffer_transformer/config",
+            "PUFFER_TRANSFORMER_DIR": "/opt/gamegym/puffer_transformer",
+        },
+        workdir="/workspace",
+        inner_args=inner,
+        container_name=container_name,
+        gpu_id=gpu_id,
+        use_gpu=True,
+        extra_env_vars=extra_env_vars,
+    )
+
+
+def run_phase_b_rl_in_docker(
+    image: str,
+    sandbox_b: Path,
+    scratch_dir: Path,
+    run_dir: Path,
+    puffer_rl_bin: Path,
+    runner: str,
+    model: str | None,
+    max_turns: int,
+    max_minutes: int,
+    trace_filename: str = "phase_b_trace.jsonl",
+    custom_cmd: str | None = None,
+    gpu_id: str | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Execute Phase B RL Transformer agent inside an isolated GPU Docker container."""
+    trace_staging = run_dir / f"{Path(trace_filename).stem}_box"
+    trace_staging.mkdir(parents=True, exist_ok=True)
+    cname = _safe_container_name("pbrl", run_dir)
+    cmd = build_phase_b_rl_docker_cmd(
+        image=image,
+        sandbox_b=sandbox_b,
+        scratch_dir=scratch_dir,
+        trace_dir=trace_staging,
+        puffer_rl_bin=puffer_rl_bin,
+        runner=runner,
+        model=model,
+        max_turns=max_turns,
+        max_minutes=max_minutes,
+        trace_filename=trace_filename,
+        custom_cmd=custom_cmd,
+        gpu_id=gpu_id,
+        container_name=cname,
+    )
+    return _run_docker_with_teardown(
+        cmd=cmd,
+        container_name=cname,
+        timeout_sec=(max_minutes + 5) * 60,
+        staged_trace=trace_staging / trace_filename,
+        dst_trace=run_dir / trace_filename,
+    )
+
+
 def run_phase_c_audit_in_docker(
     image: str,
     run_dir: Path,

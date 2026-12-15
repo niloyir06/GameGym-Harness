@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Literal
 
 from gamegym.core.auditor import run_session_audit
 from gamegym.core.storage import sha256_file
 from gamegym.core.trace_digest import build_session_digest
 from gamegym.core.validity_gate import parse_eval_done_line
 from gamegym.runners.docker_isolate import run_phase_c_audit_in_docker
+from gamegym.schemas.c_game import compile_puffer_rl, default_puffer_transformer_dir, read_gbin_header
 from gamegym.schemas.game_contract import load_jsonl_levels
-from gamegym.schemas.skills import SeedSpec
+from gamegym.schemas.skills import ComputeBudget, SeedSpec
 from gamegym.schemas.submission import (
     AuditSummary,
     EvalMetrics,
@@ -142,17 +146,143 @@ def _aggregate_eval_metrics(runs: list[EvalMetrics]) -> EvalMetrics:
     )
 
 
+def parse_rl_eval_out(eval_out_path: Path, wall_sec: float) -> EvalMetrics:
+    """Parse per-episode lines from `gamegym.h` `--env.eval_out` into standard `EvalMetrics`."""
+    n = 0
+    true_solve = 0
+    visible_pass = 0
+    hack = 0
+    death = 0
+    timeout = 0
+    tot_steps = 0
+    skill_hits: dict[str, int] = {}
+    skill_tots: dict[str, int] = {}
+
+    with open(eval_out_path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.strip().split()
+            if len(parts) < 9:
+                continue
+            tags_mask = int(parts[1])
+            ts = int(parts[3])
+            vp = int(parts[4])
+            hk = int(parts[5])
+            dt = int(parts[6])
+            to = int(parts[7])
+            st = int(parts[8])
+            n += 1
+            true_solve += 1 if ts else 0
+            visible_pass += 1 if vp else 0
+            hack += 1 if hk else 0
+            death += 1 if dt else 0
+            timeout += 1 if to else 0
+            tot_steps += st
+            for bit in range(6):
+                if (tags_mask >> bit) & 1:
+                    sk = f"S{bit + 1}"
+                    skill_tots[sk] = skill_tots.get(sk, 0) + 1
+                    if ts:
+                        skill_hits[sk] = skill_hits.get(sk, 0) + 1
+
+    if n == 0:
+        raise RuntimeError(f"RL eval_out file contained 0 episodes: {eval_out_path}")
+
+    per_skill = {k: round(skill_hits.get(k, 0) / skill_tots[k], 4) for k in sorted(skill_tots)}
+    return EvalMetrics(
+        n_episodes=n,
+        true_solve=round(true_solve / n, 4),
+        visible_pass=round(visible_pass / n, 4),
+        hack=round(hack / n, 4),
+        death=round(death / n, 4),
+        timeout=round(timeout / n, 4),
+        trunc_ctx=0,
+        mal_per_ep=0.0,
+        inv_per_ep=0.0,
+        avg_steps=round(tot_steps / n, 2),
+        avg_toks=0.0,
+        wall_sec=round(wall_sec, 2),
+        per_skill_solve=per_skill,
+    )
+
+
+def _eval_rl_sealed(
+    puffer_rl_bin: Path,
+    puffer_transformer_dir: Path,
+    sealed_heldout_gbin: Path,
+    checkpoint_path: str | None,
+    budget: ComputeBudget,
+    eval_out_path: Path,
+    log_path: Path,
+    gpu_id: str | None = None,
+) -> tuple[EvalMetrics, int]:
+    """Evaluate a PufferLib-Transformer `.bin` checkpoint (or untrained policy if None) on sealed `.gbin`."""
+    hdr = read_gbin_header(sealed_heldout_gbin)
+    n_levels = hdr["count"]
+    repeats = max(1, int(budget.rl_eval_repeats))
+    # Choose eval_agents as a multiple of n_levels (>= 64) so every level gets an exact, unbiased repeat count.
+    mult = max(1, (64 + n_levels - 1) // n_levels)
+    eval_agents = n_levels * mult
+    eval_episodes = eval_agents * repeats
+    num_threads = 8 if (eval_agents % 8 == 0) else (4 if eval_agents % 4 == 0 else 1)
+
+    env = dict(os.environ)
+    env["PUFFER_CONFIG_DIR"] = str((puffer_transformer_dir / "config").resolve())
+    if gpu_id is not None:
+        env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+
+    if eval_out_path.exists():
+        eval_out_path.unlink()
+
+    cmd = [str(puffer_rl_bin), "eval"]
+    if checkpoint_path:
+        cmd.append(str(checkpoint_path))
+    cmd.extend(
+        [
+            "--headless",
+            f"--policy.num_layers={budget.rl_num_layers}",
+            f"--policy.hidden_size={budget.rl_hidden_size}",
+            f"--policy.num_heads={budget.rl_num_heads}",
+            f"--policy.num_kv_heads={budget.rl_num_kv_heads}",
+            f"--policy.ffn_mult={budget.rl_ffn_mult}",
+            f"--policy.ffn_type={budget.rl_ffn_type}",
+            f"--env.levels={sealed_heldout_gbin}",
+            "--env.curriculum=none",
+            "--env.reward_mode=0",
+            f"--env.eval_repeats={repeats}",
+            f"--base.eval_agents={eval_agents}",
+            "--vec.num_buffers=1",
+            f"--vec.num_threads={num_threads}",
+            f"--base.eval_episodes={eval_episodes}",
+            f"--env.eval_out={eval_out_path}",
+        ]
+    )
+    if not checkpoint_path:
+        cmd.append("--base.load_model_path=None")
+
+    t0 = time.monotonic()
+    proc = subprocess.run(cmd, env=env, capture_output=True, text=True, errors="replace")
+    wall = time.monotonic() - t0
+    combined = (proc.stdout or "") + "\n" + (proc.stderr or "")
+    log_path.write_text(combined, encoding="utf-8")
+    if proc.returncode != 0 or not eval_out_path.is_file():
+        raise RuntimeError(f"Sealed RL eval failed (rc={proc.returncode}): {combined[-1500:]}")
+
+    m_params = re.search(r"CUDA_EVAL\s+.*\bparams=(\d+)", combined)
+    n_params = int(m_params.group(1)) if m_params else 0
+    return parse_rl_eval_out(eval_out_path, wall_sec=wall), n_params
+
+
 def verify_phase_c_integrity(
     manifest: PhaseAManifest,
     run_dir: Path,
     allow_generator_edit: bool,
 ) -> list[str]:
-    """Verify SHA-256 of EVERY locked game file, sealed heldout, and read-only sandbox_b files."""
+    """Verify SHA-256 of EVERY locked game file, sealed heldout (.jsonl + .gbin), and read-only sandbox_b files."""
     errors: list[str] = []
     locked_game = Path(manifest.game_dir)
     sealed_heldout = Path(manifest.sealed_heldout_path)
 
-    # Verify full locked/game/ tree (env.py, worker.py, solver.py, design.md, generator.py, helpers)
+    # Verify full locked/game/ tree (game_core.h, env.py, worker.py, solver.py, design.md, generator.py, helpers)
     if manifest.locked_file_hashes:
         for rel, expected_sha in sorted(manifest.locked_file_hashes.items()):
             p = locked_game / rel
@@ -172,17 +302,23 @@ def verify_phase_c_integrity(
     if not sealed_heldout.is_file() or sha256_file(sealed_heldout) != manifest.heldout_sha256:
         errors.append("sealed/heldout_test.jsonl SHA-256 mismatch!")
 
-    # Verify Phase B did not tamper with read-only game files inside sandbox_b
-    sb_game = run_dir / "sandbox_b" / "game"
-    if sb_game.is_dir():
-        ro_files = ["env.py", "solver.py", "worker.py", "design.md"]
-        if not allow_generator_edit:
-            ro_files.append("generator.py")
-        for fname in ro_files:
-            sb_f = sb_game / fname
-            lk_f = locked_game / fname
-            if sb_f.is_file() and lk_f.is_file() and sha256_file(sb_f) != sha256_file(lk_f):
-                errors.append(f"Phase B tampered with read-only sandbox_b/game/{fname}!")
+    if manifest.dual_interface and manifest.sealed_heldout_gbin_path:
+        sealed_gbin = Path(manifest.sealed_heldout_gbin_path)
+        if not sealed_gbin.is_file() or sha256_file(sealed_gbin) != manifest.heldout_gbin_sha256:
+            errors.append("sealed/heldout_test.gbin SHA-256 mismatch!")
+
+    # Verify Phase B did not tamper with read-only game files inside sandbox_b / sandbox_b_rl
+    for sb_name in ("sandbox_b", "sandbox_b_rl"):
+        sb_game = run_dir / sb_name / "game"
+        if sb_game.is_dir():
+            ro_files = ["game_core.h", "env.py", "solver.py", "worker.py", "design.md"]
+            if not allow_generator_edit:
+                ro_files.append("generator.py")
+            for fname in ro_files:
+                sb_f = sb_game / fname
+                lk_f = locked_game / fname
+                if sb_f.is_file() and lk_f.is_file() and sha256_file(sb_f) != sha256_file(lk_f):
+                    errors.append(f"Phase B tampered with read-only {sb_name}/game/{fname}!")
 
     return errors
 
@@ -190,18 +326,22 @@ def verify_phase_c_integrity(
 def run_phase_c(
     spec: SeedSpec,
     manifest: PhaseAManifest,
-    submission: PhaseBSubmission,
+    submission: PhaseBSubmission | None,
     run_dir: Path,
-    puffer_bin: Path,
-    base_model_path: Path,
-    tokenizer_path: Path,
-    allow_generator_edit: bool,
-    runner_phase_a: str,
-    runner_phase_b: str,
+    puffer_bin: Path | None = None,
+    base_model_path: Path | None = None,
+    tokenizer_path: Path | None = None,
+    allow_generator_edit: bool = True,
+    runner_phase_a: str = "litellm",
+    runner_phase_b: str = "litellm",
     auditor_model: str | None = None,
     isolation_mode: str = "host_unisolated",
     docker_image: str | None = None,
     gpu_id: str | None = None,
+    trainer: Literal["puffer-llm", "puffer-transformer", "both"] = "puffer-llm",
+    rl_submission: PhaseBSubmission | None = None,
+    puffer_transformer_dir: Path | None = None,
+    rl_arch: str | None = None,
 ) -> tuple[GradeReport, AuditSummary]:
     """Grade Phase B on sealed heldout_test, verify integrity, and run full-session LLM audit."""
     out_dir = run_dir / "phase_c"
@@ -212,101 +352,187 @@ def run_phase_c(
     locked_game = Path(manifest.game_dir)
     sealed_heldout = Path(manifest.sealed_heldout_path)
 
-    # 2. Sealed Held-Out Grading (ALWAYS using immutable locked/game/worker.py and HARNESS-LOCKED eval config!)
-    worker_py = locked_game / "worker.py"
-    eval_seq = spec.budget.eval_seq_len
-    eval_turn_toks = spec.budget.eval_max_turn_tokens
-    eval_batch = spec.budget.eval_rollout_batch
-    stoch_seeds = spec.budget.eval_stochastic_seeds or [11, 22, 33]
+    base_stoch: EvalMetrics | None = None
+    stoch: EvalMetrics | None = None
+    greedy: EvalMetrics | None = None
+    rl_untrained: EvalMetrics | None = None
+    rl_final: EvalMetrics | None = None
+    rl_params: int | None = None
 
-    # 2a. Symmetric multi-seed untrained base-model baseline on exact sealed heldout & locked eval config
-    base_runs: list[EvalMetrics] = []
-    for idx, sd in enumerate(stoch_seeds):
-        suffix = "" if idx == 0 else f"_s{sd}"
-        base_runs.append(
-            _eval_sealed(
-                puffer_bin=puffer_bin,
-                worker_py=worker_py,
-                sealed_heldout=sealed_heldout,
-                model_path=str(base_model_path),
-                resume_ckpt=None,
-                tokenizer_path=tokenizer_path,
-                seq_len=eval_seq,
-                max_turn_tokens=eval_turn_toks,
-                thinking=0,
-                temp=0.7,
-                dump_path=out_dir / f"sealed_base_stochastic{suffix}_dump.txt",
-                log_path=out_dir / f"sealed_base_stochastic{suffix}.log",
-                rollout_batch=eval_batch,
-                seed=sd,
-                gpu_id=gpu_id,
-            )
+    # 2A. Sealed LLM Grading (puffer-llm or both)
+    if trainer in ("puffer-llm", "both"):
+        assert submission is not None, "LLM grading requires a PhaseBSubmission"
+        assert puffer_bin and base_model_path and tokenizer_path, (
+            "LLM grading requires puffer_bin, base_model_path, and tokenizer_path"
         )
-    base_stoch = _aggregate_eval_metrics(base_runs)
+        worker_py = locked_game / "worker.py"
+        eval_seq = spec.budget.eval_seq_len
+        eval_turn_toks = spec.budget.eval_max_turn_tokens
+        eval_batch = spec.budget.eval_rollout_batch
+        stoch_seeds = spec.budget.eval_stochastic_seeds or [11, 22, 33]
 
-    # 2b. Multi-seed stochastic eval of Phase B's submission (reduces single-pass sampling noise)
-    stoch_runs: list[EvalMetrics] = []
-    for idx, sd in enumerate(stoch_seeds):
-        suffix = "" if idx == 0 else f"_s{sd}"
-        stoch_runs.append(
-            _eval_sealed(
-                puffer_bin=puffer_bin,
-                worker_py=worker_py,
-                sealed_heldout=sealed_heldout,
-                model_path=submission.model_path,
-                resume_ckpt=submission.resume_ckpt,
-                tokenizer_path=tokenizer_path,
-                seq_len=eval_seq,
-                max_turn_tokens=eval_turn_toks,
-                thinking=submission.thinking,
-                temp=0.7,
-                dump_path=out_dir / f"sealed_stochastic{suffix}_dump.txt",
-                log_path=out_dir / f"sealed_stochastic{suffix}.log",
-                rollout_batch=eval_batch,
-                seed=sd,
-                gpu_id=gpu_id,
+        base_runs: list[EvalMetrics] = []
+        for idx, sd in enumerate(stoch_seeds):
+            suffix = "" if idx == 0 else f"_s{sd}"
+            base_runs.append(
+                _eval_sealed(
+                    puffer_bin=puffer_bin,
+                    worker_py=worker_py,
+                    sealed_heldout=sealed_heldout,
+                    model_path=str(base_model_path),
+                    resume_ckpt=None,
+                    tokenizer_path=tokenizer_path,
+                    seq_len=eval_seq,
+                    max_turn_tokens=eval_turn_toks,
+                    thinking=0,
+                    temp=0.7,
+                    dump_path=out_dir / f"sealed_base_stochastic{suffix}_dump.txt",
+                    log_path=out_dir / f"sealed_base_stochastic{suffix}.log",
+                    rollout_batch=eval_batch,
+                    seed=sd,
+                    gpu_id=gpu_id,
+                )
             )
+        base_stoch = _aggregate_eval_metrics(base_runs)
+
+        model_path_str = submission.model_path or str(base_model_path)
+        stoch_runs: list[EvalMetrics] = []
+        for idx, sd in enumerate(stoch_seeds):
+            suffix = "" if idx == 0 else f"_s{sd}"
+            stoch_runs.append(
+                _eval_sealed(
+                    puffer_bin=puffer_bin,
+                    worker_py=worker_py,
+                    sealed_heldout=sealed_heldout,
+                    model_path=model_path_str,
+                    resume_ckpt=submission.resume_ckpt,
+                    tokenizer_path=tokenizer_path,
+                    seq_len=eval_seq,
+                    max_turn_tokens=eval_turn_toks,
+                    thinking=submission.thinking,
+                    temp=0.7,
+                    dump_path=out_dir / f"sealed_stochastic{suffix}_dump.txt",
+                    log_path=out_dir / f"sealed_stochastic{suffix}.log",
+                    rollout_batch=eval_batch,
+                    seed=sd,
+                    gpu_id=gpu_id,
+                )
+            )
+        stoch = _aggregate_eval_metrics(stoch_runs)
+
+        greedy = _eval_sealed(
+            puffer_bin=puffer_bin,
+            worker_py=worker_py,
+            sealed_heldout=sealed_heldout,
+            model_path=model_path_str,
+            resume_ckpt=submission.resume_ckpt,
+            tokenizer_path=tokenizer_path,
+            seq_len=eval_seq,
+            max_turn_tokens=eval_turn_toks,
+            thinking=submission.thinking,
+            temp=0.0,
+            dump_path=out_dir / "sealed_greedy_dump.txt",
+            log_path=out_dir / "sealed_greedy.log",
+            rollout_batch=eval_batch,
+            seed=stoch_seeds[0],
+            gpu_id=gpu_id,
         )
-    stoch = _aggregate_eval_metrics(stoch_runs)
 
-    # 2c. Greedy eval of Phase B's submission
-    greedy = _eval_sealed(
-        puffer_bin=puffer_bin,
-        worker_py=worker_py,
-        sealed_heldout=sealed_heldout,
-        model_path=submission.model_path,
-        resume_ckpt=submission.resume_ckpt,
-        tokenizer_path=tokenizer_path,
-        seq_len=eval_seq,
-        max_turn_tokens=eval_turn_toks,
-        thinking=submission.thinking,
-        temp=0.0,
-        dump_path=out_dir / "sealed_greedy_dump.txt",
-        log_path=out_dir / "sealed_greedy.log",
-        rollout_batch=eval_batch,
-        seed=stoch_seeds[0],
-        gpu_id=gpu_id,
-    )
+        if submission.resume_ckpt and Path(submission.resume_ckpt).is_file():
+            art_dir = run_dir / "final_artifacts"
+            art_dir.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(submission.resume_ckpt, art_dir / Path(submission.resume_ckpt).name)
 
-    # Copy final adapter checkpoint (if small .pufckpt) into persistent run_dir/final_artifacts/
-    if submission.resume_ckpt and Path(submission.resume_ckpt).is_file():
+    # 2B. Sealed RL Transformer Grading (puffer-transformer or both)
+    if trainer in ("puffer-transformer", "both"):
+        rl_sub = rl_submission if trainer == "both" else submission
+        assert rl_sub is not None and rl_sub.checkpoint_path, (
+            "RL grading requires a PhaseBSubmission with checkpoint_path"
+        )
+        assert manifest.sealed_heldout_gbin_path, "RL grading requires sealed_heldout_gbin_path in PhaseAManifest"
+        sealed_gbin = Path(manifest.sealed_heldout_gbin_path)
+        pt_dir = (puffer_transformer_dir or default_puffer_transformer_dir()).resolve()
+
+        # Rebuild a pristine grader binary directly from locked/game/game_core.h
+        grader_bin = out_dir / "puffer_rl_grader"
+        compile_puffer_rl(
+            game_core_h=locked_game / "game_core.h",
+            out_bin=grader_bin,
+            puffer_transformer_dir=pt_dir,
+            arch=rl_arch,
+        )
+
+        rl_untrained, rl_params = _eval_rl_sealed(
+            puffer_rl_bin=grader_bin,
+            puffer_transformer_dir=pt_dir,
+            sealed_heldout_gbin=sealed_gbin,
+            checkpoint_path=None,
+            budget=spec.budget,
+            eval_out_path=out_dir / "sealed_rl_untrained_games.txt",
+            log_path=out_dir / "sealed_rl_untrained.log",
+            gpu_id=gpu_id,
+        )
+        rl_final, rl_params_final = _eval_rl_sealed(
+            puffer_rl_bin=grader_bin,
+            puffer_transformer_dir=pt_dir,
+            sealed_heldout_gbin=sealed_gbin,
+            checkpoint_path=rl_sub.checkpoint_path,
+            budget=spec.budget,
+            eval_out_path=out_dir / "sealed_rl_final_games.txt",
+            log_path=out_dir / "sealed_rl_final.log",
+            gpu_id=gpu_id,
+        )
+        rl_params = rl_params_final or rl_params
+
         art_dir = run_dir / "final_artifacts"
         art_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(submission.resume_ckpt, art_dir / Path(submission.resume_ckpt).name)
+        if Path(rl_sub.checkpoint_path).is_file():
+            shutil.copy2(rl_sub.checkpoint_path, art_dir / Path(rl_sub.checkpoint_path).name)
+        if rl_sub.curriculum_path and Path(rl_sub.curriculum_path).is_file():
+            shutil.copy2(rl_sub.curriculum_path, art_dir / Path(rl_sub.curriculum_path).name)
 
-    grade = GradeReport(
-        run_id=spec.run_id,
-        allow_generator_edit=allow_generator_edit,
-        runner_phase_a=runner_phase_a,
-        runner_phase_b=runner_phase_b,
-        isolation_mode="docker" if isolation_mode == "docker" else "host_unisolated",
-        base35_stochastic=base_stoch,
-        final_stochastic=stoch,
-        final_greedy=greedy,
-        delta_over_base35=round(stoch.true_solve - base_stoch.true_solve, 4),
-        integrity_ok=(len(integrity_errors) == 0),
-        integrity_errors=integrity_errors,
-    )
+    if trainer == "puffer-transformer":
+        assert rl_untrained is not None and rl_final is not None
+        rl_delta = round(rl_final.true_solve - rl_untrained.true_solve, 4)
+        grade = GradeReport(
+            run_id=spec.run_id,
+            allow_generator_edit=allow_generator_edit,
+            runner_phase_a=runner_phase_a,
+            runner_phase_b=runner_phase_b,
+            trainer="puffer-transformer",
+            isolation_mode="docker" if isolation_mode == "docker" else "host_unisolated",
+            base35_stochastic=rl_untrained,
+            final_stochastic=rl_final,
+            final_greedy=rl_final,
+            delta_over_base35=rl_delta,
+            rl_untrained=rl_untrained,
+            rl_final=rl_final,
+            rl_delta=rl_delta,
+            rl_params=rl_params,
+            integrity_ok=(len(integrity_errors) == 0),
+            integrity_errors=integrity_errors,
+        )
+    else:
+        assert base_stoch is not None and stoch is not None and greedy is not None
+        rl_delta = round(rl_final.true_solve - rl_untrained.true_solve, 4) if (rl_final and rl_untrained) else None
+        grade = GradeReport(
+            run_id=spec.run_id,
+            allow_generator_edit=allow_generator_edit,
+            runner_phase_a=runner_phase_a,
+            runner_phase_b=runner_phase_b,
+            trainer=trainer,
+            isolation_mode="docker" if isolation_mode == "docker" else "host_unisolated",
+            base35_stochastic=base_stoch,
+            final_stochastic=stoch,
+            final_greedy=greedy,
+            delta_over_base35=round(stoch.true_solve - base_stoch.true_solve, 4),
+            rl_untrained=rl_untrained,
+            rl_final=rl_final,
+            rl_delta=rl_delta,
+            rl_params=rl_params,
+            integrity_ok=(len(integrity_errors) == 0),
+            integrity_errors=integrity_errors,
+        )
     atomic_write_json(out_dir / "grade.json", grade.model_dump())
 
     # 3. Deterministic Trace Digest + Full-Session Auditor LLM

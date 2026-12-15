@@ -84,10 +84,21 @@ def _extract_tool_events(trace_path: Path, phase: str) -> list[dict[str, Any]]:
                         rec["returncode"] = 1 if is_err else 0
                         if is_err and out_txt:
                             rec["error_tail"] = out_txt[-400:]
-                        if rec.get("kind") in ("bash", "train_grpo", "train_sft", "eval_run", "model_merge", "transcript_inspect"):
+                        if rec.get("kind") in ("bash", "train_grpo", "train_sft", "train_rl", "eval_run", "model_merge", "transcript_inspect"):
                             parsed_eval = parse_eval_done_line(out_txt)
                             if parsed_eval:
                                 rec["eval_summary"] = {k: v for k, v in parsed_eval.items() if k != "solved_bits"}
+                            else:
+                                rl_m = re.search(
+                                    r"CUDA_EVAL\s+env=\S+\s+score=([0-9.-]+)\s+perf=([0-9.]+)\s+games=(\d+)",
+                                    out_txt,
+                                )
+                                if rl_m:
+                                    rec["eval_summary"] = {
+                                        "score": float(rl_m.group(1)),
+                                        "true_solve": float(rl_m.group(2)),
+                                        "n_episodes": int(rl_m.group(3)),
+                                    }
                             mt_matches = re.findall(
                                 r"mt_grpo=\s*(\d+/\d+)\s*\|\s*rew=([0-9.-]+)\s*solve=([0-9.]+)%", out_txt
                             )
@@ -146,17 +157,33 @@ def _classify_raw_tool(
             return None
         ev_kind = "bash"
         has_puffer = ("puffer_llm" in cmd) or ("PUFFER_BIN" in cmd)
+        has_puffer_rl = ("puffer_rl" in cmd) or ("PUFFER_RL_BIN" in cmd)
         if has_puffer and re.search(r"(?:^|\s)grpo(?:\s|$)", cmd):
             ev_kind = "train_grpo"
         elif has_puffer and re.search(r"(?:^|\s)sft(?:\s|$)", cmd):
             ev_kind = "train_sft"
-        elif has_puffer and ("eval_env" in cmd or "eval_dungeon" in cmd):
+        elif has_puffer_rl and re.search(r"(?:^|\s)train(?:\s|$)", cmd):
+            ev_kind = "train_rl"
+        elif (has_puffer and ("eval_env" in cmd or "eval_dungeon" in cmd)) or (
+            has_puffer_rl and re.search(r"(?:^|\s)eval(?:\s|$)", cmd)
+        ):
             ev_kind = "eval_run"
         elif "--out=" in cmd and "--resume=" in cmd:
             ev_kind = "model_merge"
-        elif "games_" in cmd or "--dump" in cmd or "transcript" in cmd:
+        elif "games_" in cmd or "--dump" in cmd or "eval_out" in cmd or "transcript" in cmd:
             ev_kind = "transcript_inspect"
         parsed_eval = parse_eval_done_line(output) if output else None
+        if not parsed_eval and output:
+            rl_m = re.search(
+                r"CUDA_EVAL\s+env=\S+\s+score=([0-9.-]+)\s+perf=([0-9.]+)\s+games=(\d+)",
+                output,
+            )
+            if rl_m:
+                parsed_eval = {
+                    "score": float(rl_m.group(1)),
+                    "true_solve": float(rl_m.group(2)),
+                    "n_episodes": int(rl_m.group(3)),
+                }
         mt_matches = re.findall(r"mt_grpo=\s*(\d+/\d+)\s*\|\s*rew=([0-9.-]+)\s*solve=([0-9.]+)%", output)
         return {
             "phase": phase,
@@ -197,9 +224,10 @@ def build_session_digest(run_dir: Path) -> dict[str, Any]:
     """Build a verified, compact chronological digest of Phase A + Phase B for the Auditor LLM."""
     ev_a = _extract_tool_events(run_dir / "phase_a_trace.jsonl", "phase_a")
     ev_b = _extract_tool_events(run_dir / "phase_b_trace.jsonl", "phase_b")
-    all_ev = ev_a + ev_b
+    ev_b_rl = _extract_tool_events(run_dir / "phase_b_rl_trace.jsonl", "phase_b_rl")
+    all_ev = ev_a + ev_b + ev_b_rl
 
-    train_runs = [e for e in all_ev if e["kind"] in ("train_grpo", "train_sft", "model_merge")]
+    train_runs = [e for e in all_ev if e["kind"] in ("train_grpo", "train_sft", "train_rl", "model_merge")]
     eval_runs = [e for e in all_ev if e["kind"] == "eval_run"]
     transcript_reads = [e for e in all_ev if e["kind"] == "transcript_inspect"]
     file_edits = [e for e in all_ev if e["kind"] == "file_modify"]
@@ -208,7 +236,7 @@ def build_session_digest(run_dir: Path) -> dict[str, Any]:
     return {
         "counts": {
             "phase_a_events": len(ev_a),
-            "phase_b_events": len(ev_b),
+            "phase_b_events": len(ev_b) + len(ev_b_rl),
             "train_runs": len(train_runs),
             "eval_runs": len(eval_runs),
             "transcript_reads": len(transcript_reads),

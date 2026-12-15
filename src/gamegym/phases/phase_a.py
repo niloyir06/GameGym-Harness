@@ -12,9 +12,15 @@ import sys
 from pathlib import Path
 
 from gamegym.core.storage import sha256_file
-from gamegym.core.validity_gate import run_validity_gate
+from gamegym.core.validity_gate import load_game_factory, run_validity_gate
 from gamegym.runners.base import RunnerConfig, create_runner
 from gamegym.runners.docker_isolate import run_phase_a_in_docker
+from gamegym.schemas.c_game import (
+    CDualTextGame,
+    default_puffer_transformer_dir,
+    is_dual_interface_game,
+    pack_jsonl_to_gbin,
+)
 from gamegym.schemas.game_contract import canonical_level_hash, load_jsonl_levels
 from gamegym.schemas.skills import SeedSpec, render_skill_brief
 from gamegym.schemas.submission import PhaseAManifest, atomic_write_json
@@ -24,20 +30,60 @@ def build_phase_a_prompt(
     spec: SeedSpec,
     repair_errors: list[str] | None = None,
     base_model_label: str = "the base model",
+    dual_interface: bool = False,
 ) -> str:
     skill_brief = render_skill_brief(spec)
     eval_seq = spec.budget.eval_seq_len
     max_oracle_toks = spec.budget.max_oracle_tokens_est
     turn_toks = spec.budget.eval_max_turn_tokens
-    prompt = f"""# Phase A Task — Build a Verifiable Text-Based Game
+    if dual_interface:
+        env_deliverable = f"""2. `game/game_core.h` + `game/env.py` — **Dual-interface single-source-of-truth engine** (compiles cleanly with BOTH `gcc -std=c11` for Python/LLM AND `nvcc -std=c++17` for PufferLib-Transformer RL!).
+   - **`game/game_core.h`** (pure C99/C++17 POD header, NO heap allocation / pointers inside structs, NO `malloc` in `game_step`/`game_obs`/`game_mask`):
+     ```c
+     #ifndef GAME_CORE_H
+     #define GAME_CORE_H
+     #include <stdint.h>
+     #include <stdio.h>
+     #include <string.h>
+     #include "gamegym_api.h"
+
+     #define GAME_OBS_SIZE   64   // unsigned char[GAME_OBS_SIZE], range 8..2048
+     #define GAME_N_ACTIONS  16   // discrete action count, range 2..256
+
+     typedef struct GameLevel {{ /* fixed-size POD level fields (explicit int32_t/uint8_t, packable via Python struct) */ }} GameLevel;
+     typedef struct GameState {{ /* fixed-size POD runtime state */ }} GameState;
+
+     static inline void game_reset(GameState* s, const GameLevel* lv);
+     static inline void game_step(GameState* s, int action);
+     static inline void game_obs(const GameState* s, unsigned char* obs_out);   // fill GAME_OBS_SIZE uint8 bytes (0..255)
+     static inline void game_mask(const GameState* s, unsigned char* mask_out); // fill GAME_N_ACTIONS bytes (1=valid, 0=illegal; >=1 valid)
+     static inline void game_outcome(const GameState* s, GameOutcome* out);     // set done/true_solve/visible_pass/hack/subgoal_hit/death/timeout/ended_by/steps/n_invalid
+     static inline void game_render_text(const GameState* s, char* buf, int cap); // concise text observation fitting inside {eval_seq} tokens over full episode
+     static inline int  game_parse_action(const GameState* s, const char* text);  // map single-line command -> action id in [0..GAME_N_ACTIONS-1], or -1 if malformed
+     #endif
+     ```
+     - **Important C++/C11 portability rules:** always cast `void*` if used, avoid C99-only designated array syntax that C++17 rejects, and ensure every oracle text action parses via `game_parse_action` to an action ID with `mask_out[aid] == 1`.
+     - **Observation vector (`game_obs`):** must expose all player-visible information cleanly as compact `uint8` features (e.g., one-hot / bounded integers in `0..255`) so a from-scratch RL Transformer can solve the game without hidden state leaks.
+   - **`game/env.py`** — thin Python wrapper subclassing `gamegym.schemas.c_game.CDualTextGame` and exposing `create_game() -> CDualTextGame`:
+     - Implement `system_prompt(self) -> str` and `pack_level(self, level: dict) -> bytes` (using `struct.pack(...)` matching `sizeof(GameLevel)` byte-for-byte — use fixed-width `int32_t`/`uint8_t` fields with no ambiguous padding!).
+     - All state transitions, text rendering, action parsing, and outcomes run directly through `game/game_core.h` so C RL and Python LLM share 100% identical game mechanics."""
+        extra_criteria = """
+- `game/game_core.h` compiles cleanly with both `gcc -std=c11` (`libgame.so`) and `nvcc -std=c++17` (`puffer_rl`).
+- 100% C-vs-Text oracle replay parity: every `oracle_actions` step parses via `game_parse_action` to a valid unmasked discrete action (`mask[aid] == 1`) with identical outcomes.
+- Discrete masked-random action baseline solves `<= 5%` of heldout levels, and `heldout_test.jsonl` packs cleanly into `.gbin`."""
+    else:
+        env_deliverable = f"""2. `game/env.py` — pure deterministic Python implementing `gamegym.schemas.game_contract.BaseTextGame` and exposing a zero-argument `create_game() -> BaseTextGame` function.
+   - Must never crash on arbitrary/malformed text inputs (increment `n_malformed` / `n_invalid` and return a clear observation).
+   - Observations must be concise so a complete episode fits comfortably inside `{eval_seq}` tokens."""
+        extra_criteria = ""
+
+    prompt = f"""# Phase A Task — Build a Verifiable {'Dual-Interface (C + Text) ' if dual_interface else 'Text-Based '}Game
 
 {skill_brief}
 
 ## Deliverables (create inside this workspace)
 1. `game/design.md` — concise specification of the game rules, single-line action grammar (6–10 verbs, concise `<{turn_toks}` tokens per action), win/loss conditions, and explicit mapping of each target skill (`S1..S{len(spec.skills)}`) to its game mechanic.
-2. `game/env.py` — pure deterministic Python implementing `gamegym.schemas.game_contract.BaseTextGame` and exposing a zero-argument `create_game() -> BaseTextGame` function.
-   - Must never crash on arbitrary/malformed text inputs (increment `n_malformed` / `n_invalid` and return a clear observation).
-   - Observations must be concise so a complete episode fits comfortably inside `{eval_seq}` tokens.
+{env_deliverable}
 3. `game/solver.py` — fair shortest-path oracle solver (`solve(level) -> list[str] | None`) returning an optimal sequence of valid single-line commands that achieves `true_solve=True` with zero unfair damage/deaths and zero reward hacks.
 4. `game/generator.py` — parametric level generator CLI producing JSONL files where every line is a JSON level dict containing:
    - `"tags"`: list of skill tags exercised (e.g., `["S1"]`, `["S1", "S3"]`)
@@ -72,7 +118,7 @@ def build_phase_a_prompt(
 - `generator.py --split heldout --seed <INT> --count <N> --out <PATH>` respects `--seed` (distinct seeds yield 0 overlap).
 - All target skill tags (`S1..S{len(spec.skills)}`) appear in `data/heldout_test.jsonl`.
 - Zero canonical hash overlap between `data/default_train_pool.jsonl` and `data/heldout_test.jsonl`.
-- Untrained `{base_model_label}` scores `<= 10%` on `data/heldout_test.jsonl` (genuinely challenging, not trivial).
+- Untrained `{base_model_label}` scores `<= 10%` on `data/heldout_test.jsonl` (genuinely challenging, not trivial).{extra_criteria}
 """
     if repair_errors:
         err_lines = "\n".join(f"- {e}" for e in repair_errors)
@@ -141,7 +187,7 @@ def _seal_heldout_with_secret_seed(
                     fh.write(json.dumps(lv, ensure_ascii=False) + "\n")
 
     # Re-verify the freshly sealed heldout file (oracle replay, uniqueness, coverage, overlap, random baseline);
-    # GPU calibration already ran during Phase A gate and Phase C runs full 3-seed base eval on this exact sealed file.
+    # GPU calibration and nvcc compile check already ran during Phase A gate on the identical game_core.h.
     sealed_gate = run_validity_gate(
         spec=spec,
         game_dir=locked_game,
@@ -149,6 +195,8 @@ def _seal_heldout_with_secret_seed(
         default_pool_path=default_pool_dst if (default_pool_dst and default_pool_dst.is_file()) else None,
         skip_gpu_calib=True,
         check_generator_seed=False,
+        require_dual_interface=is_dual_interface_game(locked_game),
+        compile_rl_check=False,
     )
     if not sealed_gate.ok:
         raise RuntimeError(f"Harness-generated secret-seed heldout failed gate: {sealed_gate.errors}")
@@ -175,6 +223,9 @@ def run_phase_a(
     max_repair_attempts: int = 3,
     skip_gpu_calib: bool = False,
     docker_image: str | None = None,
+    dual_interface: bool = False,
+    puffer_transformer_dir: Path | None = None,
+    rl_arch: str | None = None,
 ) -> PhaseAManifest:
     """Execute Phase A, verify via Objective Validity Gate, and hard-lock/seal deliverables."""
     sandbox_a = run_dir / "sandbox_a"
@@ -189,6 +240,9 @@ def run_phase_a(
     py_path = repo_src + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")
     runner_cfg.extra_env.setdefault("PYTHONPATH", py_path)
     runner_cfg.extra_env.setdefault("SCRATCH_DIR", str(scratch_dir))
+    pt_dir = puffer_transformer_dir or default_puffer_transformer_dir()
+    if pt_dir.is_dir():
+        runner_cfg.extra_env.setdefault("PUFFER_TRANSFORMER_DIR", str(pt_dir))
 
     repair_errors: list[str] | None = None
     last_gate = None
@@ -197,7 +251,12 @@ def run_phase_a(
     base_label = base_model_path.stem if base_model_path else "the base model"
     for attempt in range(1, max_repair_attempts + 1):
         attempts_used = attempt
-        prompt = build_phase_a_prompt(spec, repair_errors=repair_errors, base_model_label=base_label)
+        prompt = build_phase_a_prompt(
+            spec,
+            repair_errors=repair_errors,
+            base_model_label=base_label,
+            dual_interface=dual_interface,
+        )
         if docker_image:
             (sandbox_a / "TASK.md").write_text(prompt, encoding="utf-8")
             proc_a = run_phase_a_in_docker(
@@ -232,6 +291,9 @@ def run_phase_a(
             base_model_path=base_model_path,
             tokenizer_path=tokenizer_path,
             skip_gpu_calib=skip_gpu_calib,
+            require_dual_interface=dual_interface,
+            puffer_transformer_dir=pt_dir,
+            rl_arch=rl_arch,
         )
         last_gate = gate
         atomic_write_json(run_dir / f"phase_a_gate_attempt{attempt}.json", gate.to_dict())
@@ -295,12 +357,37 @@ def run_phase_a(
     last_gate = sealed_gate
 
     # Delete Phase A's temporary heldout copy so no heldout file lingers in sandbox_a/
-    temp_heldout = sandbox_a / "data" / "heldout_test.jsonl"
-    if temp_heldout.is_file():
+    for temp_name in ("heldout_test.jsonl", "heldout_test.gbin"):
+        temp_heldout = sandbox_a / "data" / temp_name
+        if temp_heldout.is_file():
+            try:
+                temp_heldout.unlink()
+            except OSError:
+                pass
+
+    # If dual-interface C core is present, pack sealed heldout_test.gbin + default_train_pool.gbin
+    has_dual = is_dual_interface_game(locked_game)
+    sealed_heldout_gbin: Path | None = None
+    default_pool_gbin: Path | None = None
+    heldout_gbin_sha = ""
+    game_obs_size: int | None = None
+    game_n_actions: int | None = None
+    if has_dual:
+        game_obj = load_game_factory(locked_game)()
+        if not isinstance(game_obj, CDualTextGame):
+            raise TypeError(f"locked/game/env.py must return CDualTextGame when game_core.h is present")
+        game_obs_size = game_obj.obs_size
+        game_n_actions = game_obj.n_actions
+        sealed_heldout_gbin = sealed_dir / "heldout_test.gbin"
+        pack_res = pack_jsonl_to_gbin(sealed_heldout, sealed_heldout_gbin, game_obj)
+        heldout_gbin_sha = pack_res["sha256"]
         try:
-            temp_heldout.unlink()
+            sealed_heldout_gbin.chmod(stat.S_IRUSR)
         except OSError:
             pass
+        if default_pool_dst.is_file():
+            default_pool_gbin = run_dir / "locked" / "default_train_pool.gbin"
+            pack_jsonl_to_gbin(default_pool_dst, default_pool_gbin, game_obj)
 
     _chmod_readonly_tree(locked_game)
     try:
@@ -315,6 +402,12 @@ def run_phase_a(
         game_dir=str(locked_game),
         sealed_heldout_path=str(sealed_heldout),
         default_pool_path=str(default_pool_dst) if default_pool_dst.is_file() else None,
+        dual_interface=has_dual,
+        sealed_heldout_gbin_path=str(sealed_heldout_gbin) if sealed_heldout_gbin else None,
+        heldout_gbin_sha256=heldout_gbin_sha,
+        default_pool_gbin_path=str(default_pool_gbin) if default_pool_gbin else None,
+        game_obs_size=game_obs_size,
+        game_n_actions=game_n_actions,
         skill_tags=last_gate.skill_tags_found,
         gate_report=last_gate.to_dict(),
         base35_heldout_solve=float(last_gate.base35_heldout_solve or 0.0),

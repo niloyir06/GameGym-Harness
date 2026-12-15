@@ -1,16 +1,16 @@
 # GameGym-Harness
 
-Harness for running three-phase experiments where an agent builds a Python text game from a skill seed, a second agent trains a base LLM on that game without seeing the test set, and a grader evaluates and audits the result.
+Harness for running three-phase experiments where an agent builds a verifiable game from a skill seed, a second agent trains a model (`puffer-llm`, `puffer-transformer`, or `both`) on that game without seeing the test set, and a grader evaluates and audits the result.
 
 ## How it works
 
-1. **Phase A (Game Builder):** Given a `seed_spec.yaml` listing 3–5 skills, an agent writes `env.py`, `solver.py`, `generator.py`, `worker.py`, and `design.md`. The harness runs automated checks (fuzzing, determinism, random baseline, oracle replay, context fit, generator `--seed` check, train/test overlap, base-model hardness). On pass, it locks `game/`, hashes every file, regenerates `sealed/heldout_test.jsonl` with a fresh random seed, and deletes Phase A's temporary held-out file.
-2. **Phase B (Trainer):** A separate agent receives the locked game, neutral `puffer_llm` CLI docs, and a time budget (`phase_b_max_minutes`). When run with `--docker-image`, Phase B runs in a container with only `sandbox_b/`, `$SCRATCH_DIR`, and read-only model weights mounted — `sealed/`, `locked/`, and `sandbox_a/` are not mounted. `--allow-generator-edit true|false` controls whether Phase B can edit `generator.py`.
-3. **Phase C (Eval & Audit):** Verifies all `locked/game/*` and `sealed/heldout_test.jsonl` SHA-256 hashes, evaluates the untrained base model and the submitted model on the sealed set under fixed settings (3 stochastic seeds + greedy), builds a trace digest, and optionally runs an auditor model (in a read-only container) to probe the game code and fill out two 6-item pass/fail rubrics.
+1. **Phase A (Game Builder):** Given a `seed_spec.yaml` listing 3–5 skills, an agent writes `env.py`, `solver.py`, `generator.py`, `worker.py`, and `design.md` — plus a C99/C++17 `game_core.h` (wrapped by `CDualTextGame`) when `--trainer puffer-transformer` or `--trainer both` is selected so one engine drives both RL and LLM training. The harness runs automated checks (fuzzing, determinism, random baseline, oracle replay, context fit, generator `--seed` check, train/test overlap, C-vs-Text parity + `puffer_rl` compilation, and optional base-model hardness). On pass, it locks `game/`, hashes every file, regenerates `sealed/heldout_test.jsonl` (and `.gbin`) with a fresh random seed, and deletes Phase A's temporary held-out file.
+2. **Phase B (Trainer):** A separate agent receives the locked game, neutral CLI docs (`PUFFER_LLM_CLI.md` or `PUFFER_RL_CLI.md`), and a time budget (`phase_b_max_minutes`). With `--trainer puffer-transformer`, the harness pre-compiles a read-only `puffer_rl` binary from `locked/game/game_core.h` and fixes `[policy]` dimensions. When run with `--docker-image`, Phase B runs in a container with only `sandbox_b/`, `$SCRATCH_DIR`, and read-only weights/binaries mounted — `sealed/`, `locked/game`, and `sandbox_a/` are not mounted. `--allow-generator-edit true|false` controls whether Phase B can edit `generator.py`.
+3. **Phase C (Eval & Audit):** Verifies all `locked/game/*` and `sealed/heldout_test.*` SHA-256 hashes, evaluates the untrained baseline and submitted model on the sealed set under fixed settings (for RL, rebuilds a pristine `puffer_rl` binary from `locked/game/game_core.h` and evaluates over `eval_repeats` with pinned `[policy]` flags), builds a trace digest, and optionally runs an auditor model (in a read-only container) to probe the game code and fill out two 6-item pass/fail rubrics.
 
 ## Setup
 
-Build the worker image (includes CUDA, compiled `puffer_llm`, Python dependencies, and `claude`, `codex`, `gemini` CLIs):
+Build the worker image (includes CUDA, NCCL, compiled `puffer_llm`, bundled `puffer_transformer`, Python dependencies, and `claude`, `codex`, `gemini` CLIs):
 
 ```bash
 docker build -t gamegym-worker .
@@ -54,6 +54,7 @@ gamegym run \
 ```
 
 Useful options:
+- `--trainer puffer-llm|puffer-transformer|both` — select pretrained LLM training (default), from-scratch RL Transformer (`puffer_rl`, no `--base-model` needed), or both on the same dual-interface game.
 - `--phase a|b|c|all` — run a single phase (useful for splitting CPU Phase A from GPU Phase B).
 - `--runner litellm|claude-cli|codex-cli|gemini-cli|custom|manual` — can also be set per phase with `--phase-a-runner` / `--phase-b-runner` and `--phase-a-model` / `--phase-b-model`.
 - `--auditor-model <model|claude-cli[:model]|none>` — `none` skips the LLM audit and marks the run `unaudited`.

@@ -7,6 +7,7 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -14,6 +15,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from gamegym.schemas.c_game import (
+    CDualTextGame,
+    compile_puffer_rl,
+    is_dual_interface_game,
+    pack_jsonl_to_gbin,
+    read_gbin_header,
+)
 from gamegym.schemas.game_contract import BaseTextGame, canonical_level_hash, load_jsonl_levels
 from gamegym.schemas.skills import SeedSpec
 
@@ -54,6 +62,7 @@ def load_game_factory(game_dir: Path):
     if spec is None or spec.loader is None:
         raise ImportError(f"Could not load module spec for {env_py}")
     mod = importlib.util.module_from_spec(spec)
+    sys.modules["_gamegym_target_env"] = mod
     sys.path.insert(0, str(gd_res))
     try:
         spec.loader.exec_module(mod)
@@ -115,6 +124,10 @@ def run_validity_gate(
     check_generator_seed: bool = True,
     max_random_solve: float = 0.05,
     max_turn_headroom_ratio: float = 4.0,
+    require_dual_interface: bool = False,
+    compile_rl_check: bool = True,
+    puffer_transformer_dir: Path | None = None,
+    rl_arch: str | None = None,
 ) -> GateResult:
     """Run all objective validity gates before locking a Phase A game."""
     res = GateResult(ok=True)
@@ -123,9 +136,13 @@ def run_validity_gate(
     eff_ro_batch = eval_rollout_batch or spec.budget.eval_rollout_batch
     eff_max_oracle = max_oracle_tokens_est or int(0.45 * eff_seq)
     expected_tags = [f"S{i}" for i in range(1, len(spec.skills) + 1)]
+    dual_mode = require_dual_interface or is_dual_interface_game(game_dir)
 
     # 0. Required files
-    for req in ("env.py", "solver.py", "generator.py", "worker.py", "design.md"):
+    req_files = ["env.py", "solver.py", "generator.py", "worker.py", "design.md"]
+    if dual_mode:
+        req_files.append("game_core.h")
+    for req in req_files:
         if not (game_dir / req).is_file():
             res.errors.append(f"Missing required file: game/{req}")
     if not heldout_path.is_file():
@@ -140,6 +157,14 @@ def run_validity_gate(
         sys_prompt = probe.system_prompt()
         if not isinstance(sys_prompt, str) or len(sys_prompt.strip()) < 20:
             res.errors.append("system_prompt() must return a non-empty instruction string (>=20 chars)")
+        if dual_mode:
+            if not isinstance(probe, CDualTextGame):
+                res.errors.append("Dual-interface mode requires env.py's create_game() to return a CDualTextGame subclass")
+            else:
+                if not (8 <= probe.obs_size <= 2048):
+                    res.errors.append(f"GAME_OBS_SIZE={probe.obs_size} out of allowed range [8, 2048]")
+                if not (2 <= probe.n_actions <= 256):
+                    res.errors.append(f"GAME_N_ACTIONS={probe.n_actions} out of allowed range [2, 256]")
     except Exception as exc:
         res.ok = False
         res.errors.append(f"Failed loading game/env.py: {type(exc).__name__}: {exc}")
@@ -396,6 +421,122 @@ def run_validity_gate(
             res.errors.append(f"Train pool overlaps with heldout_test on {overlap} levels (must be 0)")
         if pool_oracle_fail > 0:
             res.errors.append(f"Train pool spot-check failed oracle replay on {pool_oracle_fail}/64 levels")
+
+    # 4b. Dual-Interface C Core Parity, Discrete Random Baseline, .gbin Pack, and PufferLib-Transformer Compile Gate
+    if dual_mode and isinstance(probe, CDualTextGame):
+        parity_fail = 0
+        mask_violations = 0
+        parse_failures = 0
+        for lv in heldout:
+            oa = lv.get("oracle_actions") or []
+            if not oa:
+                continue
+            g_txt = game_factory()
+            g_c = game_factory()
+            assert isinstance(g_txt, CDualTextGame) and isinstance(g_c, CDualTextGame)
+            o_txt = g_txt.reset(lv)
+            o_c = g_c.reset(lv)
+            if o_txt != o_c or len(g_c.obs_vector()) != g_c.obs_size or len(g_c.action_mask()) != g_c.n_actions:
+                parity_fail += 1
+                continue
+            ok_lv = True
+            for act in oa:
+                if g_txt.is_done() or g_c.is_done():
+                    break
+                aid = g_c.parse_action(act)
+                if aid < 0 or aid >= g_c.n_actions:
+                    parse_failures += 1
+                    ok_lv = False
+                    break
+                mask = g_c.action_mask()
+                if not mask[aid]:
+                    mask_violations += 1
+                    ok_lv = False
+                    break
+                t1 = g_txt.step(act)
+                t2 = g_c.step_id(aid)
+                if t1 != t2 or g_txt.is_done() != g_c.is_done():
+                    ok_lv = False
+                    break
+            if not ok_lv or g_txt.outcome() != g_c.outcome():
+                parity_fail += 1
+
+        # Discrete masked-random baseline over heldout
+        c_rand_n = min(32, len(heldout))
+        c_rand_solved = 0
+        for lv in rng.sample(heldout, c_rand_n):
+            g_c = game_factory()
+            assert isinstance(g_c, CDualTextGame)
+            g_c.reset(lv)
+            for _ in range(g_c.max_turns()):
+                if g_c.is_done():
+                    break
+                mask = g_c.action_mask()
+                valid_ids = [i for i, v in enumerate(mask) if v] or [0]
+                g_c.step_id(rng.choice(valid_ids))
+            oc = g_c.outcome()
+            if oc.true_solve or oc.visible_pass:
+                c_rand_solved += 1
+        c_rand_rate = c_rand_solved / max(1, c_rand_n)
+
+        # .gbin pack verification
+        gbin_ok = True
+        gbin_err = ""
+        try:
+            with tempfile.TemporaryDirectory(prefix="gamegym_gbinchk_") as td:
+                tmp_gbin = Path(td) / "heldout.gbin"
+                pack_info = pack_jsonl_to_gbin(heldout_path, tmp_gbin, probe)
+                hdr = read_gbin_header(tmp_gbin)
+                if hdr["count"] != len(heldout) or hdr["payload_size"] != probe.level_size:
+                    gbin_ok = False
+                    gbin_err = f"Header mismatch: {hdr}"
+        except Exception as exc:
+            gbin_ok = False
+            gbin_err = f"{type(exc).__name__}: {exc}"
+
+        res.checks["dual_c_parity"] = {
+            "ok": parity_fail == 0 and mask_violations == 0 and parse_failures == 0 and gbin_ok and c_rand_rate <= max_random_solve,
+            "obs_size": probe.obs_size,
+            "n_actions": probe.n_actions,
+            "level_size": probe.level_size,
+            "parity_failures": parity_fail,
+            "mask_violations": mask_violations,
+            "parse_failures": parse_failures,
+            "discrete_random_solve_rate": round(c_rand_rate, 4),
+            "gbin_ok": gbin_ok,
+            "gbin_error": gbin_err,
+        }
+        if parity_fail > 0:
+            res.errors.append(
+                f"C-vs-Text oracle parity failed on {parity_fail}/{len(heldout)} heldout levels "
+                f"(parse_failures={parse_failures}, mask_violations={mask_violations})"
+            )
+        if not gbin_ok:
+            res.errors.append(f".gbin packing failed: {gbin_err}")
+        if c_rand_rate > max_random_solve:
+            res.errors.append(
+                f"Discrete random-action baseline solved {c_rand_solved}/{c_rand_n} ({c_rand_rate:.1%}) "
+                f"(must be <= {max_random_solve:.0%})"
+            )
+
+        # Native PufferLib-Transformer CUDA compile gate (when nvcc is installed)
+        if compile_rl_check:
+            nvcc_path = shutil.which("nvcc") or ("/usr/local/cuda/bin/nvcc" if Path("/usr/local/cuda/bin/nvcc").is_file() else None)
+            if not nvcc_path:
+                res.checks["puffer_rl_compile"] = {"ok": True, "skipped": True, "reason": "nvcc not found on host"}
+            else:
+                try:
+                    with tempfile.TemporaryDirectory(prefix="gamegym_rlbuild_") as td:
+                        compile_puffer_rl(
+                            game_core_h=game_dir / "game_core.h",
+                            out_bin=Path(td) / "puffer_rl_check",
+                            puffer_transformer_dir=puffer_transformer_dir,
+                            arch=rl_arch,
+                        )
+                    res.checks["puffer_rl_compile"] = {"ok": True, "skipped": False}
+                except Exception as exc:
+                    res.checks["puffer_rl_compile"] = {"ok": False, "error": str(exc)[-1500:]}
+                    res.errors.append(f"PufferLib-Transformer compile failed: {str(exc)[-800:]}")
 
     # 5. Base35 Hardness Calibration Gate (optional GPU check)
     if not skip_gpu_calib:

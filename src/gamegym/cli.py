@@ -63,11 +63,26 @@ def cmd_run(args: argparse.Namespace) -> None:
         spec.budget.eval_rollout_batch = args.eval_rollout_batch
 
     scratch_dir = resolve_scratch_dir(spec.run_id, explicit=args.scratch_dir)
+    trainer = args.trainer
+    dual_interface = (
+        args.dual_interface
+        if args.dual_interface is not None
+        else (trainer in ("puffer-transformer", "both"))
+    )
+    pt_dir = Path(args.puffer_transformer_dir) if args.puffer_transformer_dir else None
+
     state_path = local_run_dir / "state.json"
     state = RunState.load(state_path) if state_path.is_file() else RunState(
-        run_id=spec.run_id, seed_path=str(seed_local), scratch_dir=str(scratch_dir)
+        run_id=spec.run_id,
+        seed_path=str(seed_local),
+        scratch_dir=str(scratch_dir),
+        trainer=trainer,
+        phase_b_rl_status="pending" if trainer == "both" else "skipped",
     )
     state.scratch_dir = str(scratch_dir)
+    state.trainer = trainer
+    if trainer == "both" and state.phase_b_rl_status == "skipped":
+        state.phase_b_rl_status = "pending"
     state.save(state_path)
 
     default_puffer = Path(__file__).resolve().parents[2] / "puffer_llm" / "puffer_llm"
@@ -92,6 +107,9 @@ def cmd_run(args: argparse.Namespace) -> None:
                 max_turns=spec.budget.phase_a_max_turns,
                 max_minutes=spec.budget.phase_a_max_minutes,
             )
+            eff_skip_gpu_calib = args.skip_gpu_calib or (
+                trainer == "puffer-transformer" and not (puffer_bin and base_model and tokenizer)
+            )
             manifest_a = run_phase_a(
                 spec=spec,
                 run_dir=local_run_dir,
@@ -100,8 +118,11 @@ def cmd_run(args: argparse.Namespace) -> None:
                 puffer_bin=puffer_bin,
                 base_model_path=base_model,
                 tokenizer_path=tokenizer,
-                skip_gpu_calib=args.skip_gpu_calib,
+                skip_gpu_calib=eff_skip_gpu_calib,
                 docker_image=args.docker_image,
+                dual_interface=dual_interface,
+                puffer_transformer_dir=pt_dir,
+                rl_arch=args.rl_arch,
             )
             state.phase_a_attempts = int(
                 (manifest_a.gate_report.get("checks", {}).get("phase_a_attempts") or {}).get("attempts", 1)
@@ -125,40 +146,88 @@ def cmd_run(args: argparse.Namespace) -> None:
     manifest = PhaseAManifest.model_validate(json.loads(manifest_path.read_text(encoding="utf-8")))
 
     # ---- Phase B ----
-    if args.phase in ("b", "all") and state.phase_b_status != "done":
-        assert puffer_bin and base_model and tokenizer, "Phase B requires --puffer-bin, --base-model, --tokenizer"
-        state.phase_b_status = "running"
-        state.save(state_path)
-        try:
-            cfg_b = RunnerConfig(
-                runner=phase_b_runner,
-                model=phase_b_model,
-                custom_cmd=args.runner_cmd,
-                max_turns=spec.budget.phase_b_max_turns,
-                max_minutes=spec.budget.phase_b_max_minutes,
-            )
-            run_phase_b(
-                spec=spec,
-                manifest=manifest,
-                run_dir=local_run_dir,
-                scratch_dir=scratch_dir,
-                runner_cfg=cfg_b,
-                puffer_bin=puffer_bin,
-                base_model_path=base_model,
-                tokenizer_path=tokenizer,
-                allow_generator_edit=spec.allow_generator_edit,
-                gpu_id=args.gpu,
-                docker_image=args.docker_image,
-            )
-            state.phase_b_isolation = "docker" if args.docker_image else "host_unisolated"
-            state.phase_b_status = "done"
-            state.error = None
+    if args.phase in ("b", "all"):
+        # Primary Phase B (puffer-llm for "puffer-llm"/"both", or puffer-transformer for "puffer-transformer")
+        primary_trainer = "puffer-transformer" if trainer == "puffer-transformer" else "puffer-llm"
+        if state.phase_b_status != "done":
+            if primary_trainer == "puffer-llm":
+                assert puffer_bin and base_model and tokenizer, (
+                    "Phase B (puffer-llm) requires --puffer-bin, --base-model, --tokenizer"
+                )
+            state.phase_b_status = "running"
             state.save(state_path)
-        except Exception as exc:
-            state.phase_b_status = "failed"
-            state.error = str(exc)
+            try:
+                cfg_b = RunnerConfig(
+                    runner=phase_b_runner,
+                    model=phase_b_model,
+                    custom_cmd=args.runner_cmd,
+                    max_turns=spec.budget.phase_b_max_turns,
+                    max_minutes=spec.budget.phase_b_max_minutes,
+                )
+                run_phase_b(
+                    spec=spec,
+                    manifest=manifest,
+                    run_dir=local_run_dir,
+                    scratch_dir=scratch_dir,
+                    runner_cfg=cfg_b,
+                    puffer_bin=puffer_bin,
+                    base_model_path=base_model,
+                    tokenizer_path=tokenizer,
+                    allow_generator_edit=spec.allow_generator_edit,
+                    gpu_id=args.gpu,
+                    docker_image=args.docker_image,
+                    trainer=primary_trainer,
+                    sandbox_name="sandbox_b",
+                    trace_filename="phase_b_trace.jsonl",
+                    puffer_transformer_dir=pt_dir,
+                    rl_arch=args.rl_arch,
+                )
+                state.phase_b_isolation = "docker" if args.docker_image else "host_unisolated"
+                state.phase_b_status = "done"
+                state.error = None
+                state.save(state_path)
+            except Exception as exc:
+                state.phase_b_status = "failed"
+                state.error = str(exc)
+                state.save(state_path)
+                raise
+
+        # Secondary Phase B RL sandbox when trainer == "both"
+        if trainer == "both" and state.phase_b_rl_status != "done":
+            state.phase_b_rl_status = "running"
             state.save(state_path)
-            raise
+            try:
+                cfg_b_rl = RunnerConfig(
+                    runner=phase_b_runner,
+                    model=phase_b_model,
+                    custom_cmd=args.runner_cmd,
+                    max_turns=spec.budget.phase_b_max_turns,
+                    max_minutes=spec.budget.phase_b_max_minutes,
+                )
+                run_phase_b(
+                    spec=spec,
+                    manifest=manifest,
+                    run_dir=local_run_dir,
+                    scratch_dir=scratch_dir,
+                    runner_cfg=cfg_b_rl,
+                    allow_generator_edit=spec.allow_generator_edit,
+                    gpu_id=args.gpu,
+                    docker_image=args.docker_image,
+                    trainer="puffer-transformer",
+                    sandbox_name="sandbox_b_rl",
+                    trace_filename="phase_b_rl_trace.jsonl",
+                    puffer_transformer_dir=pt_dir,
+                    rl_arch=args.rl_arch,
+                )
+                state.phase_b_isolation = "docker" if args.docker_image else "host_unisolated"
+                state.phase_b_rl_status = "done"
+                state.error = None
+                state.save(state_path)
+            except Exception as exc:
+                state.phase_b_rl_status = "failed"
+                state.error = str(exc)
+                state.save(state_path)
+                raise
 
     if args.phase == "b":
         if is_s3_uri(out_uri):
@@ -168,19 +237,45 @@ def cmd_run(args: argparse.Namespace) -> None:
 
     # ---- Phase C ----
     if args.phase in ("c", "all") and state.phase_c_status != "done":
-        assert puffer_bin and base_model and tokenizer, "Phase C requires --puffer-bin, --base-model, --tokenizer"
+        if trainer in ("puffer-llm", "both"):
+            assert puffer_bin and base_model and tokenizer, (
+                "Phase C (puffer-llm) requires --puffer-bin, --base-model, --tokenizer"
+            )
         state.phase_c_status = "running"
         state.save(state_path)
         try:
             sub_path = local_run_dir / "sandbox_b" / "final_submission.json"
             submission = PhaseBSubmission.model_validate(json.loads(sub_path.read_text(encoding="utf-8")))
-            submission.model_path = (
-                _remap_container_path(submission.model_path, local_run_dir / "sandbox_b", scratch_dir, base_model)
-                or str(base_model)
-            )
-            submission.resume_ckpt = _remap_container_path(
-                submission.resume_ckpt, local_run_dir / "sandbox_b", scratch_dir, base_model
-            )
+            if trainer == "puffer-transformer":
+                submission.trainer = "puffer-transformer"
+                submission.checkpoint_path = _remap_container_path(
+                    submission.checkpoint_path, local_run_dir / "sandbox_b", scratch_dir
+                )
+                submission.curriculum_path = _remap_container_path(
+                    submission.curriculum_path, local_run_dir / "sandbox_b", scratch_dir
+                )
+            else:
+                submission.trainer = "puffer-llm"
+                submission.model_path = (
+                    _remap_container_path(submission.model_path, local_run_dir / "sandbox_b", scratch_dir, base_model)
+                    or (str(base_model) if base_model else "")
+                )
+                submission.resume_ckpt = _remap_container_path(
+                    submission.resume_ckpt, local_run_dir / "sandbox_b", scratch_dir, base_model
+                )
+
+            rl_submission: PhaseBSubmission | None = None
+            if trainer == "both":
+                rl_sub_path = local_run_dir / "sandbox_b_rl" / "final_submission.json"
+                rl_submission = PhaseBSubmission.model_validate(json.loads(rl_sub_path.read_text(encoding="utf-8")))
+                rl_submission.trainer = "puffer-transformer"
+                rl_submission.checkpoint_path = _remap_container_path(
+                    rl_submission.checkpoint_path, local_run_dir / "sandbox_b_rl", scratch_dir
+                )
+                rl_submission.curriculum_path = _remap_container_path(
+                    rl_submission.curriculum_path, local_run_dir / "sandbox_b_rl", scratch_dir
+                )
+
             grade, summary = run_phase_c(
                 spec=spec,
                 manifest=manifest,
@@ -196,23 +291,35 @@ def cmd_run(args: argparse.Namespace) -> None:
                 isolation_mode=state.phase_b_isolation,
                 docker_image=args.docker_image,
                 gpu_id=args.gpu,
+                trainer=trainer,
+                rl_submission=rl_submission,
+                puffer_transformer_dir=pt_dir,
+                rl_arch=args.rl_arch,
             )
             state.phase_c_status = "done"
             state.error = None
             state.save(state_path)
             if args.cleanup_scratch:
                 keep: list[Path] = []
-                for cand in (submission.model_path, submission.resume_ckpt):
-                    if not cand:
+                for sub_obj in (submission, rl_submission):
+                    if not sub_obj:
                         continue
-                    cp = Path(cand)
-                    if cp.is_file() and cp.resolve().is_relative_to(scratch_dir.resolve()):
-                        keep.append(cp)
+                    for cand in (sub_obj.model_path, sub_obj.resume_ckpt, sub_obj.checkpoint_path):
+                        if not cand:
+                            continue
+                        cp = Path(cand)
+                        if cp.is_file() and cp.resolve().is_relative_to(scratch_dir.resolve()):
+                            keep.append(cp)
                 n_rm = cleanup_scratch_dir(scratch_dir, preserve_paths=tuple(keep))
                 print(f"[scratch cleanup] removed {n_rm} ephemeral files from {scratch_dir} (preserved {len(keep)})")
+            rl_str = (
+                f" | rl={grade.rl_final.true_solve:.2%} (delta={grade.rl_delta:+.2%})"
+                if (grade.rl_final is not None and grade.rl_delta is not None and trainer == "both")
+                else ""
+            )
             print(
-                f"[Phase C DONE] {spec.run_id} | stoch={grade.final_stochastic.true_solve:.2%} | "
-                f"greedy={grade.final_greedy.true_solve:.2%} | delta={grade.delta_over_base35:+.2%} | "
+                f"[Phase C DONE] {spec.run_id} ({trainer}) | stoch={grade.final_stochastic.true_solve:.2%} | "
+                f"greedy={grade.final_greedy.true_solve:.2%} | delta={grade.delta_over_base35:+.2%}{rl_str} | "
                 f"hack={grade.final_stochastic.hack:.2%} | audit={summary.integrity_verdict}"
             )
         except Exception as exc:
@@ -301,7 +408,15 @@ def cmd_run_isolated_agent(args: argparse.Namespace) -> None:
         custom_cmd=args.runner_cmd,
         max_turns=args.max_turns,
         max_minutes=args.max_minutes,
-        readonly_paths=("game/env.py", "game/solver.py", "game/worker.py", "game/design.md", "PUFFER_LLM_CLI.md"),
+        readonly_paths=(
+            "game/game_core.h",
+            "game/env.py",
+            "game/solver.py",
+            "game/worker.py",
+            "game/design.md",
+            "PUFFER_LLM_CLI.md",
+            "PUFFER_RL_CLI.md",
+        ),
     )
     runner = create_runner(cfg.runner)
     res = runner.run(sandbox, task_md.read_text(encoding="utf-8"), Path(args.trace), cfg)
@@ -351,6 +466,20 @@ def main(argv: list[str] | None = None) -> None:
     sp_run.add_argument("--local-work-dir", default=None)
     sp_run.add_argument("--scratch-dir", default=None, help="Fast ephemeral SCRATCH_DIR (auto-detects NVMe)")
     sp_run.add_argument("--phase", choices=("a", "b", "c", "all"), default="all")
+    sp_run.add_argument(
+        "--trainer",
+        choices=("puffer-llm", "puffer-transformer", "both"),
+        default="puffer-llm",
+        help="Training backend: puffer-llm (pretrained LLM), puffer-transformer (from-scratch RL Transformer), or both",
+    )
+    sp_run.add_argument(
+        "--dual-interface",
+        type=_str2bool,
+        default=None,
+        help="Require dual-interface C core + text wrapper in Phase A (auto-enabled for puffer-transformer/both)",
+    )
+    sp_run.add_argument("--puffer-transformer-dir", default=None, help="Path to bundled puffer_transformer directory")
+    sp_run.add_argument("--rl-arch", default=None, help="CUDA arch override for puffer_rl builds (e.g. sm_89 or native)")
     sp_run.add_argument("--allow-generator-edit", type=_str2bool, default=None)
     sp_run.add_argument("--runner", default="litellm")
     sp_run.add_argument("--phase-a-runner", default=None)

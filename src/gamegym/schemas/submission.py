@@ -55,6 +55,12 @@ class PhaseAManifest(BaseModel):
     game_dir: str
     sealed_heldout_path: str
     default_pool_path: str | None = None
+    dual_interface: bool = False
+    sealed_heldout_gbin_path: str | None = None
+    heldout_gbin_sha256: str = ""
+    default_pool_gbin_path: str | None = None
+    game_obs_size: int | None = None
+    game_n_actions: int | None = None
     skill_tags: list[str] = Field(default_factory=list)
     gate_report: dict[str, Any] = Field(default_factory=dict)
     base35_heldout_solve: float = 0.0
@@ -69,8 +75,11 @@ class PhaseAManifest(BaseModel):
 class PhaseBSubmission(BaseModel):
     """Written by Phase B inside its sandbox to declare its final trained model for Phase C grading."""
 
-    model_path: str  # Path to base or merged .pufllm (or "BASE" for default base model)
+    trainer: Literal["puffer-llm", "puffer-transformer"] = "puffer-llm"
+    model_path: str | None = None  # Path to base or merged .pufllm (or "BASE") for puffer-llm
     resume_ckpt: str | None = None  # Optional .pufckpt LoRA adapter on top of model_path
+    checkpoint_path: str | None = None  # Path to .bin weights checkpoint for puffer-transformer
+    curriculum_path: str | None = None  # Optional curriculum file used by puffer-transformer
     seq_len: int = 4096
     max_turn_tokens: int = 24
     thinking: int = 0
@@ -98,11 +107,16 @@ class GradeReport(BaseModel):
     allow_generator_edit: bool
     runner_phase_a: str
     runner_phase_b: str
+    trainer: Literal["puffer-llm", "puffer-transformer", "both"] = "puffer-llm"
     isolation_mode: Literal["docker", "host_unisolated"] = "host_unisolated"
     base35_stochastic: EvalMetrics | None = None
     final_stochastic: EvalMetrics
     final_greedy: EvalMetrics
     delta_over_base35: float = 0.0
+    rl_untrained: EvalMetrics | None = None
+    rl_final: EvalMetrics | None = None
+    rl_delta: float | None = None
+    rl_params: int | None = None
     integrity_ok: bool = True
     integrity_errors: list[str] = Field(default_factory=list)
     graded_at: str = Field(default_factory=utc_now_iso)
@@ -212,8 +226,10 @@ class RunState(BaseModel):
     run_id: str
     seed_path: str
     scratch_dir: str
+    trainer: Literal["puffer-llm", "puffer-transformer", "both"] = "puffer-llm"
     phase_a_status: Literal["pending", "running", "done", "failed"] = "pending"
     phase_b_status: Literal["pending", "running", "done", "failed"] = "pending"
+    phase_b_rl_status: Literal["pending", "running", "done", "failed", "skipped"] = "skipped"
     phase_c_status: Literal["pending", "running", "done", "failed"] = "pending"
     phase_b_isolation: Literal["docker", "host_unisolated"] = "host_unisolated"
     phase_a_attempts: int = 0

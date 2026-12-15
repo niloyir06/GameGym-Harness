@@ -172,6 +172,14 @@ class ComputeBudget(BaseModel):
     eval_max_turn_tokens: int = 24
     eval_rollout_batch: int = 64
     eval_stochastic_seeds: list[int] = Field(default_factory=lambda: [11, 22, 33])
+    # Pinned PufferLib-Transformer policy architecture & eval repeats (used when trainer is puffer-transformer / both)
+    rl_num_layers: int = 3
+    rl_hidden_size: int = 128
+    rl_num_heads: int = 4
+    rl_num_kv_heads: int = 1
+    rl_ffn_mult: int = 2
+    rl_ffn_type: str = "relu2"
+    rl_eval_repeats: int = 3
 
     @property
     def max_oracle_tokens_est(self) -> int:
