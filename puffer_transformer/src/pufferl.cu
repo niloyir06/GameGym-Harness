@@ -3134,6 +3134,20 @@ TrainResult run_train(Ini* ini, TrainContext* ctx) {
     }
 
     PuffeRL* pufferl = create_pufferl(ini, ctx);
+    {
+        char init_buf[4096];
+        const char* init_path = puf_checkpoint_path_key(ini, "load_model_path", init_buf, sizeof(init_buf));
+        if (init_path) {
+            pufferl_load_policy(pufferl, 0, init_path);
+            if (pufferl->hypers.async) {
+                puf_copy(&pufferl->actor_param, &pufferl->policies[0].param, pufferl->default_stream);
+                cudaStreamSynchronize(pufferl->default_stream);
+            }
+            if (ctx->artifact_owner) {
+                fprintf(stderr, "train: warm-started policies[0] from %s\n", init_path);
+            }
+        }
+    }
     Selfplay selfplay = {0};
     if (use_selfplay) {
         char initial_checkpoint[4096];
