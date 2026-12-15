@@ -486,8 +486,11 @@ static void rollout_multiturn_continuous(
         bool thinking_on,
         std::vector<MultiTurnTrajectory>& out_trajs,
         bool verbose_first,
-        DoneCb on_ep_done) {
+        DoneCb on_ep_done,
+        const bool* early_stop = nullptr,
+        int* out_started_eps = nullptr) {
     out_trajs.assign((size_t)N_total, MultiTurnTrajectory{});
+    if (out_started_eps) *out_started_eps = 0;
     if (N_total <= 0) return;
     int K = (K_slots < N_total) ? K_slots : N_total;
     if (K < 1) K = 1;
@@ -556,7 +559,7 @@ static void rollout_multiturn_continuous(
     };
 
     auto refill_slots_batch = [&](const std::vector<int>& slots_to_refill) {
-        if (slots_to_refill.empty()) return;
+        if (slots_to_refill.empty() || (early_stop && *early_stop)) return;
         std::vector<int> r_slots, r_tasks, r_eps;
         r_slots.reserve(slots_to_refill.size());
         r_tasks.reserve(slots_to_refill.size());
@@ -587,6 +590,7 @@ static void rollout_multiturn_continuous(
                 pre_finished.push_back(s);
             }
         }
+        if (early_stop && *early_stop) break;
         if (!pre_finished.empty()) refill_slots_batch(pre_finished);
 
         for (int s = 0; s < K; s++) {
@@ -664,8 +668,10 @@ static void rollout_multiturn_continuous(
                 traj_msk[s].push_back(0);
             }
         }
+        if (early_stop && *early_stop) break;
         if (!post_finished.empty()) refill_slots_batch(post_finished);
     }
+    if (out_started_eps) *out_started_eps = next_ep;
 }
 
 // Single-wave convenience wrapper (preserves exact API for tests & callers)
@@ -718,14 +724,36 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
 
     bool use_kl = (gc.kl_coef > 0.0f);
     size_t fp8_est = (tc.use_fp8 && lc.enabled() && !use_qlora) ? (m.param_alloc.total_bytes / 2ull) : 0ull;
-    size_t gen_kv_est = (size_t)K_ro * (size_t)cfg.num_full_layers() * 2 * cfg.num_kv_heads * T_max * cfg.head_dim * sizeof(llm_t)
-        + (cfg.has_linear_layers() ? ((size_t)K_ro * (size_t)cfg.num_linear_layers() * ((size_t)cfg.lin_num_v_heads * cfg.lin_head_k_dim * cfg.lin_head_v_dim * sizeof(llm_gdn_state_t) + (size_t)cfg.lin_conv_dim() * 3 * sizeof(llm_t))) : 0ull)
+    size_t gen_kv_est = (size_t)(K_ro + 1) * (size_t)cfg.num_full_layers() * 2 * cfg.num_kv_heads * T_max * cfg.head_dim * sizeof(llm_t)
+        + (cfg.has_linear_layers() ? ((size_t)(K_ro + 1) * (size_t)cfg.num_linear_layers() * ((size_t)cfg.lin_num_v_heads * cfg.lin_head_k_dim * cfg.lin_head_v_dim * sizeof(llm_gdn_state_t) + (size_t)cfg.lin_conv_dim() * 3 * sizeof(llm_t))) : 0ull)
         + (size_t)K_ro * cfg.vocab_size * sizeof(llm_t)
         + (size_t)K_ro * pf_chunk_T * (cfg.hidden_size * 5 + cfg.intermediate_size * 3 + cfg.qkv_dim() * 2) * sizeof(llm_t)
         + ((use_kl && !lc.enabled()) ? m.param_alloc.total_bytes : 0ull)
         + fp8_est
         + 1024ull * 1024ull * 1024ull;
-    m.init_train(B_tr, T_max, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(),
+
+    // T3: Auto-select wider varlen packing bin T_train = 2 * T_max (up to 4096) ONLY when VRAM fits
+    // BOTH full activation keep=L AND full GDN chunk forward cache (all linear layers) + headroom!
+    // On 80GB+ GPUs (H100/B300), this halves microbatches with zero recomputation; on 48GB L40S, keeps 2048 + 24/24 GDN cache!
+    int T_train = T_max;
+    if (const char* env_tp = getenv("PUFLLM_TRAIN_PACK_T")) {
+        int v = atoi(env_tp);
+        if (v >= T_max && (v % 64) == 0) T_train = v;
+    } else if (B_tr == 1 && T_max <= 2048 && B_ro >= 8 && tc.keep_layers == -1) {
+        int cand_T = T_max * 2;
+        if (cand_T > 4096) cand_T = 4096;
+        size_t free_v = 0, tot_v = 0;
+        cudaMemGetInfo(&free_v, &tot_v);
+        size_t N2 = (size_t)B_tr * cand_T;
+        size_t est_act2 = (size_t)cfg.num_layers * (N2 * ((size_t)cfg.hidden_size * 3 + (size_t)cfg.intermediate_size * 3 + (size_t)cfg.lin_in_all_dim() * 2 + (size_t)cfg.qkv_dim()) * sizeof(llm_t));
+        size_t n_lin = (size_t)cfg.num_linear_layers();
+        size_t est_gdn_sc2 = cfg.has_linear_layers()
+            ? (LLMGDNChunkFwdCache::bytes_per_slot(B_tr, cand_T, cfg.lin_num_v_heads, cfg.lin_head_k_dim, cfg.lin_head_v_dim) * (n_lin + 2ull)) : 0ull;
+        size_t est_opt = lc.enabled() ? (m.lora_param_alloc.total_bytes * 6ull) : (m.param_alloc.total_bytes * 6ull);
+        size_t need2 = est_act2 + est_gdn_sc2 + est_opt + gen_kv_est + 4096ull * 1024ull * 1024ull;
+        if (free_v > need2) T_train = cand_T;
+    }
+    m.init_train(B_tr, T_train, tc.ce_chunk_tokens, tc.grad_checkpoint != 0, !lc.enabled(),
         tc.use_fp8 != 0, tc.keep_layers, gen_kv_est);
 
     void* ref_param_base = nullptr;
@@ -751,16 +779,17 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     cudaMemGetInfo(&free_vram, &total_vram);
     double used_gb = (double)(total_vram - free_vram) / (1024.0 * 1024.0 * 1024.0);
     const char* mode_str = use_qlora ? "QLoRA-NF4" : (m.is_fp8_lora ? (m.fp8_ctx.hw_fp8 ? "FP8-LoRA(hw)" : "FP8-LoRA(qdq)") : (lc.enabled() ? "LoRA" : "Full"));
-    printf("[MT-GRPO/%s] model=%s | mode=%s(r=%d) | keep=%d/%d | T_max=%d turn_tok=%d | levels=%d | prompts=%d x G=%d (B_ro=%d, K_ro=%d, B_tr=%d, ep=%d, kl=%.3f, rmode=%d, think=%d) | trainable=%.2fM | VRAM=%.2f GB\n",
+    printf("[MT-GRPO/%s] model=%s | mode=%s(r=%d) | keep=%d/%d gdn_cache=%d/%d | T_max=%d T_tr=%d turn_tok=%d | levels=%d | prompts=%d x G=%d (B_ro=%d, K_ro=%d, B_tr=%d, ep=%d, kl=%.3f, rmode=%d, think=%d) | trainable=%.2fM | VRAM=%.2f GB\n",
         mc.env_name, model_path, mode_str, lc.rank, m.stored_layers, cfg.num_layers,
-        T_max, mc.max_turn_tokens, env.num_tasks(),
+        m.gdn_cached_layers + (m.last_lin_layer >= 0 ? 1 : 0), cfg.num_linear_layers(),
+        T_max, T_train, mc.max_turn_tokens, env.num_tasks(),
         gc.prompts_per_step, gc.group_size, B_ro, K_ro, B_tr, gc.grpo_epochs, gc.kl_coef,
         mc.reward_mode, mc.thinking, (double)trainable / 1e6, used_gb);
 
     cudaStream_t grpo_stream = nullptr;
     LLM_CUDA_CHECK(cudaStreamCreateWithFlags(&grpo_stream, cudaStreamNonBlocking));
 
-    size_t N_mb = (size_t)B_tr * T_max;
+    size_t N_mb = (size_t)B_tr * T_train;
     size_t max_ro_toks = (size_t)B_ro * T_max;
     int *d_tok = nullptr, *d_doc = nullptr, *d_pos = nullptr;
     int *d_act_idx = nullptr, *d_act_tgt = nullptr;
@@ -782,49 +811,67 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     LLM_CUDA_CHECK(cudaMemset(d_metrics, 0, 3 * sizeof(float)));
     LLM_CUDA_CHECK(cudaStreamSynchronize(0));
 
-    // Split CUDA Graphs for transformer layers (forward, ref forward, backward)
-    cudaGraphExec_t fwd_layers_exec = nullptr;
-    cudaGraphExec_t ref_layers_exec = nullptr;
-    cudaGraphExec_t bwd_layers_exec = nullptr;
-    if (tc.use_cudagraphs != 0) {
-        m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+    // T3: Multi-bucket Split CUDA Graphs for transformer layers (captures any encountered 512-tok bucket lazily!)
+    struct TrainGraphTriple {
+        cudaGraphExec_t fwd = nullptr;
+        cudaGraphExec_t ref = nullptr;
+        cudaGraphExec_t bwd = nullptr;
+    };
+    std::unordered_map<int, TrainGraphTriple> train_graphs;
+    auto ensure_train_graphs = [&](int T_run) -> const TrainGraphTriple* {
+        if (tc.use_cudagraphs == 0) return nullptr;
+        auto it = train_graphs.find(T_run);
+        if (it != train_graphs.end()) return &it->second;
+        size_t N_run = (size_t)B_tr * (size_t)T_run;
+        LLM_CUDA_CHECK(cudaMemsetAsync(d_tok, 0, N_run * sizeof(int), grpo_stream));
+        LLM_CUDA_CHECK(cudaMemsetAsync(d_doc, 0, N_run * sizeof(int), grpo_stream));
+        LLM_CUDA_CHECK(cudaMemsetAsync(d_pos, 0, N_run * sizeof(int), grpo_stream));
+        TrainGraphTriple tg{};
+        m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
         cudaGraph_t gf = nullptr;
         LLM_CUDA_CHECK(cudaStreamBeginCapture(grpo_stream, cudaStreamCaptureModeRelaxed));
-        m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+        m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamEndCapture(grpo_stream, &gf));
-        LLM_CUDA_CHECK(cudaGraphInstantiate(&fwd_layers_exec, gf, nullptr, nullptr, 0));
+        LLM_CUDA_CHECK(cudaGraphInstantiate(&tg.fwd, gf, nullptr, nullptr, 0));
         LLM_CUDA_CHECK(cudaGraphDestroy(gf));
 
         if (d_ref_all) {
             if (lc.enabled()) m.bypass_lora = true;
             else m.rebase_params(ref_param_base);
-            m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+            m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
             LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
             cudaGraph_t gr = nullptr;
             LLM_CUDA_CHECK(cudaStreamBeginCapture(grpo_stream, cudaStreamCaptureModeRelaxed));
-            m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+            m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
             LLM_CUDA_CHECK(cudaStreamEndCapture(grpo_stream, &gr));
-            LLM_CUDA_CHECK(cudaGraphInstantiate(&ref_layers_exec, gr, nullptr, nullptr, 0));
+            LLM_CUDA_CHECK(cudaGraphInstantiate(&tg.ref, gr, nullptr, nullptr, 0));
             LLM_CUDA_CHECK(cudaGraphDestroy(gr));
             if (lc.enabled()) m.bypass_lora = false;
             else m.rebase_params(m.param_alloc.base);
         }
 
         m.zero_grads(grpo_stream);
-        m.layers_forward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
-        LLM_CUDA_CHECK(cudaMemsetAsync(m.tmp_h, 0, N_mb * cfg.hidden_size * sizeof(llm_t), grpo_stream));
-        m.layers_backward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+        m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
+        LLM_CUDA_CHECK(cudaMemsetAsync(m.tmp_h, 0, N_run * cfg.hidden_size * sizeof(llm_t), grpo_stream));
+        m.layers_backward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
         cudaGraph_t gb = nullptr;
         LLM_CUDA_CHECK(cudaStreamBeginCapture(grpo_stream, cudaStreamCaptureModeRelaxed));
-        m.layers_backward(d_tok, B_tr, T_max, grpo_stream, d_doc, d_pos);
+        m.layers_backward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
         LLM_CUDA_CHECK(cudaStreamEndCapture(grpo_stream, &gb));
-        LLM_CUDA_CHECK(cudaGraphInstantiate(&bwd_layers_exec, gb, nullptr, nullptr, 0));
+        LLM_CUDA_CHECK(cudaGraphInstantiate(&tg.bwd, gb, nullptr, nullptr, 0));
         LLM_CUDA_CHECK(cudaGraphDestroy(gb));
         m.zero_grads(grpo_stream);
         LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
-    }
+        auto res = train_graphs.emplace(T_run, tg);
+        return &res.first->second;
+    };
+    // Default 0 = exact 64-tok trimming (zero wasted padding FLOPs on compute-bound GPUs; full T_train bins still hit CUDA Graph).
+    // Opt-in PUFLLM_GRAPH_BUCKET=256|512 enables lazy multi-bucket CUDA Graphs for launch-bound small models / ultra-fast GPUs.
+    int graph_bucket_q = 0;
+    if (const char* env_gb = getenv("PUFLLM_GRAPH_BUCKET")) graph_bucket_q = atoi(env_gb);
+    if (tc.use_cudagraphs != 0) ensure_train_graphs(T_train);
 
     int n_tasks = env.num_tasks();
     int* task_perm = (int*)malloc((size_t)n_tasks * sizeof(int));
@@ -841,19 +888,26 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         printf("[MT-GRPO] Resumed from %s at step=%d/%d (opt_step=%d, cursor=%d)\n",
             resume_path, start_step, tc.total_steps, opt.step_count, t_cursor);
     }
+    if (m.is_fp8_lora && lc.enabled()) {
+        m.sync_fp8_merged_lora(grpo_stream);
+        LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
+    }
 
-    // Host staging buffers for FFD-packed training sequences (sized for full rounded microbatch padding!)
+    // T3: Pinned host staging buffers for FFD-packed training sequences (zero pageable H2D stalls!)
     size_t max_packed_toks = (size_t)max_mb * N_mb;
-    std::vector<int> h_full_tok(max_packed_toks);
+    int *h_full_tok = nullptr, *h_full_doc = nullptr, *h_full_pos = nullptr;
+    int *h_act_idx = nullptr, *h_act_tgt = nullptr;
+    float *h_act_msk = nullptr, *h_act_adv = nullptr;
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_full_tok, max_packed_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_full_doc, max_packed_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_full_pos, max_packed_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_idx, max_ro_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_tgt, max_ro_toks * sizeof(int), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_msk, max_ro_toks * sizeof(float), cudaHostAllocDefault));
+    LLM_CUDA_CHECK(cudaHostAlloc(&h_act_adv, max_ro_toks * sizeof(float), cudaHostAllocDefault));
     std::vector<int> h_full_tgt(max_packed_toks);
-    std::vector<int> h_full_doc(max_packed_toks);
-    std::vector<int> h_full_pos(max_packed_toks);
     std::vector<float> h_full_msk(max_packed_toks);
     std::vector<float> h_full_adv(max_packed_toks);
-    std::vector<int> h_act_idx(max_ro_toks);
-    std::vector<int> h_act_tgt(max_ro_toks);
-    std::vector<float> h_act_msk(max_ro_toks);
-    std::vector<float> h_act_adv(max_ro_toks);
     std::vector<int> mb_act_off((size_t)max_mb, 0);
     std::vector<int> mb_act_cnt((size_t)max_mb, 0);
 
@@ -869,22 +923,14 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         double ts0 = llm_wall_time();
 
         // 1. Sample `prompts_per_step` levels and replicate each `group_size` times.
-        //    With --dyn-rounds=R (dynamic sampling), repeat sample+rollout up to R rounds, keeping only
-        //    groups with both wins and losses until `prompts_per_step` of them are collected; any shortfall
-        //    is filled with the other groups (zero advantage).
-        std::vector<int> step_tasks((size_t)B_ro);
+        //    With --dyn-rounds=R (R >= 2), stream up to R * prompts_per_step groups continuously through K_ro
+        //    slots (zero inter-round drain-to-zero barrier!) and stop the moment `prompts_per_step` mixed groups complete.
         std::vector<int> step_picked;
-        std::vector<unsigned char> round_is_replay((size_t)gc.prompts_per_step, 0);
         std::vector<MultiTurnTrajectory> trajs((size_t)B_ro);
-        std::vector<MultiTurnTrajectory> dyn_mixed, dyn_other;
-        int n_replayed = 0, n_rounds = 0, n_replay_new = 0, n_replay_drop = 0;
+        int n_replayed = 0, n_prompts_tried = 0, n_replay_new = 0, n_replay_drop = 0;
         int stage_before = env.has_curriculum() ? env.curriculum_stage() : -1;
-        const int max_rounds = (mc.dyn_rounds > 0) ? mc.dyn_rounds : 1;
-        for (int round = 0; round < max_rounds; round++) {
-        n_rounds++;
-        std::fill(round_is_replay.begin(), round_is_replay.end(), (unsigned char)0);
-        if (env.has_curriculum()) env.prefetch_curriculum_samples(gc.prompts_per_step, &cu_rng);
-        for (int pi = 0; pi < gc.prompts_per_step; pi++) {
+        auto sample_one_level = [&](unsigned char& is_rep_out) -> int {
+            is_rep_out = 0;
             int tidx = -1;
             if (mc.replay_prob > 0.0f && !replay.empty() &&
                 (double)rand_r(&cu_rng) / ((double)RAND_MAX + 1.0) < mc.replay_prob) {
@@ -898,62 +944,48 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     for (int x : step_picked) dup |= (x == replay[j].level);
                     if (!dup) tidx = replay[j].level;
                 }
-                if (tidx >= 0) { n_replayed++; round_is_replay[(size_t)pi] = 1; }
+                if (tidx >= 0) { n_replayed++; is_rep_out = 1; }
             }
-            if (tidx >= 0) {
-                // drawn from the replay buffer
-            } else if (env.has_curriculum()) {
-                tidx = env.sample_curriculum_level(&cu_rng);
-            } else {
-                if (t_cursor >= n_tasks) {
-                    t_cursor = 0;
-                    if (tc.shuffle) llm_shuffle_indices(task_perm, n_tasks, shuf_rng);
+            if (tidx < 0) {
+                if (env.has_curriculum()) {
+                    tidx = env.sample_curriculum_level(&cu_rng);
+                } else {
+                    if (t_cursor >= n_tasks) {
+                        t_cursor = 0;
+                        if (tc.shuffle) llm_shuffle_indices(task_perm, n_tasks, shuf_rng);
+                    }
+                    tidx = task_perm[t_cursor++];
                 }
-                tidx = task_perm[t_cursor++];
             }
             step_picked.push_back(tidx);
-            for (int g = 0; g < gc.group_size; g++) step_tasks[(size_t)(pi * gc.group_size + g)] = tidx;
-        }
-
-        // 2. Run multi-turn rollouts with continuous slot-level batching (shared loop with eval_dungeon!)
-        {
-            uint64_t round_seed = (uint64_t)tc.seed + (uint64_t)step * 10007ULL + (uint64_t)round * 7919ULL;
-            rollout_multiturn_continuous(gen, tok, env, step_tasks.data(), B_ro, K_ro,
-                T_max, mc.max_turn_tokens, gc.temperature, gc.top_k, gc.top_p, round_seed,
-                mc.thinking != 0, trajs, false, [](int) {});
-        }
-        // Record every freshly sampled (non-replayed) episode to the curriculum BEFORE dynamic filtering,
-        // so solve-rate / learnability stats are unbiased by --dyn-rounds or --replay.
-        if (env.has_curriculum()) {
-            std::vector<MultiTurnTrajectory> rec_eps;
-            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
-                if (round_is_replay[(size_t)pi]) continue;
+            return tidx;
+        };
+        auto record_group_stats = [&](const std::vector<MultiTurnTrajectory>& buf, int pi, unsigned char is_rep) {
+            if (env.has_curriculum() && !is_rep) {
+                std::vector<MultiTurnTrajectory> rec_eps;
+                rec_eps.reserve((size_t)gc.group_size);
                 for (int g = 0; g < gc.group_size; g++) {
                     MultiTurnTrajectory stub;
-                    const auto& tr = trajs[(size_t)(pi * gc.group_size + g)];
+                    const auto& tr = buf[(size_t)(pi * gc.group_size + g)];
                     stub.level_index = tr.level_index;
                     stub.true_solve = tr.true_solve;
                     stub.steps = tr.steps;
                     rec_eps.push_back(stub);
                 }
+                env.record_episodes_batch(rec_eps);
             }
-            env.record_episodes_batch(rec_eps);
-        }
-        // Update/evict replay entries on EVERY round's groups (so replayed levels that turn all-win/all-loss
-        // are always evicted even when later dyn rounds replace dyn_other).
-        if (mc.replay_prob > 0.0f) {
-            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
-                int lvl = trajs[(size_t)(pi * gc.group_size)].level_index;
+            if (mc.replay_prob > 0.0f) {
+                int lvl = buf[(size_t)(pi * gc.group_size)].level_index;
                 int wins = 0;
                 for (int g = 0; g < gc.group_size; g++) {
-                    const auto& tr = trajs[(size_t)(pi * gc.group_size + g)];
+                    const auto& tr = buf[(size_t)(pi * gc.group_size + g)];
                     wins += (mc.reward_mode == 0) ? tr.true_solve : tr.visible_pass;
                 }
                 float p = (float)wins / (float)gc.group_size;
                 int j = -1;
                 for (size_t k = 0; k < replay.size(); k++) if (replay[k].level == lvl) { j = (int)k; break; }
                 if (wins > 0 && wins < gc.group_size) {
-                    if (j >= 0) { replay[(size_t)j].score = p * (1 - p); continue; }
+                    if (j >= 0) { replay[(size_t)j].score = p * (1 - p); return; }
                     if ((int)replay.size() >= mc.replay_max) {
                         size_t lo = 0;
                         for (size_t k = 1; k < replay.size(); k++) if (replay[k].score < replay[lo].score) lo = k;
@@ -966,35 +998,88 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     n_replay_drop++;
                 }
             }
-        }
-        if (mc.dyn_rounds <= 0) break;
-        for (int pi = 0; pi < gc.prompts_per_step; pi++) {   // sort this round's groups into mixed / other
-            // "mixed" = the group's rewards differ (with the win-only reward: both wins and losses)
-            float rmin = trajs[(size_t)(pi * gc.group_size)].reward, rmax = rmin;
+        };
+        auto is_group_mixed = [&](const std::vector<MultiTurnTrajectory>& buf, int pi) -> bool {
+            if (mc.dyn_win) {
+                int wins = 0;
+                for (int g = 0; g < gc.group_size; g++) wins += buf[(size_t)(pi * gc.group_size + g)].true_solve;
+                return wins > 0 && wins < gc.group_size;
+            }
+            float rmin = buf[(size_t)(pi * gc.group_size)].reward, rmax = rmin;
             for (int g = 1; g < gc.group_size; g++) {
-                float r = trajs[(size_t)(pi * gc.group_size + g)].reward;
+                float r = buf[(size_t)(pi * gc.group_size + g)].reward;
                 rmin = r < rmin ? r : rmin; rmax = r > rmax ? r : rmax;
             }
-            bool mixed = (rmax - rmin) > 1e-6f;
-            if (mc.dyn_win) {   // --dyn-win=1: a group counts as mixed only if it has both true wins and losses
-                int wins = 0;
-                for (int g = 0; g < gc.group_size; g++) wins += trajs[(size_t)(pi * gc.group_size + g)].true_solve;
-                mixed = wins > 0 && wins < gc.group_size;
+            return (rmax - rmin) > 1e-6f;
+        };
+
+        if (mc.dyn_rounds > 1) {
+            int max_groups = mc.dyn_rounds * gc.prompts_per_step;
+            int N_pool = max_groups * gc.group_size;
+            std::vector<int> pool_tasks((size_t)N_pool);
+            std::vector<unsigned char> pool_is_replay((size_t)max_groups, 0);
+            if (env.has_curriculum()) env.prefetch_curriculum_samples(max_groups, &cu_rng);
+            for (int pi = 0; pi < max_groups; pi++) {
+                int tidx = sample_one_level(pool_is_replay[(size_t)pi]);
+                for (int g = 0; g < gc.group_size; g++) pool_tasks[(size_t)(pi * gc.group_size + g)] = tidx;
             }
-            std::vector<MultiTurnTrajectory>& dst = mixed ? dyn_mixed : dyn_other;
-            if ((int)dst.size() < B_ro)
-                for (int g = 0; g < gc.group_size; g++) dst.push_back(std::move(trajs[(size_t)(pi * gc.group_size + g)]));
-        }
-        if ((int)dyn_mixed.size() >= B_ro) break;
-        }   // rounds
-        if (mc.dyn_rounds > 0) {   // assemble the step: mixed groups first, then fill with the rest
-            int n_mixed_groups = (int)dyn_mixed.size() / gc.group_size;
+
+            std::vector<MultiTurnTrajectory> pool_trajs;
+            std::vector<int> group_done_cnt((size_t)max_groups, 0);
+            std::vector<int> mixed_groups, other_groups;
+            bool stop_stream = false;
+            int started_eps = 0;
+            uint64_t step_seed = (uint64_t)tc.seed + (uint64_t)step * 10007ULL;
+            rollout_multiturn_continuous(gen, tok, env, pool_tasks.data(), N_pool, K_ro,
+                T_max, mc.max_turn_tokens, gc.temperature, gc.top_k, gc.top_p, step_seed,
+                mc.thinking != 0, pool_trajs, false, [&](int ep_idx) {
+                    int pi = ep_idx / gc.group_size;
+                    if (++group_done_cnt[(size_t)pi] == gc.group_size) {
+                        record_group_stats(pool_trajs, pi, pool_is_replay[(size_t)pi]);
+                        if (is_group_mixed(pool_trajs, pi)) {
+                            mixed_groups.push_back(pi);
+                            if ((int)mixed_groups.size() >= gc.prompts_per_step) stop_stream = true;
+                        } else {
+                            other_groups.push_back(pi);
+                        }
+                    }
+                }, &stop_stream, &started_eps);
+
+            int groups_started = (started_eps + gc.group_size - 1) / gc.group_size;
+            int groups_completed = (int)(mixed_groups.size() + other_groups.size());
+            n_prompts_tried = groups_completed;
             size_t k = 0;
-            for (size_t i = 0; i < dyn_mixed.size() && k < (size_t)B_ro; i++) trajs[k++] = std::move(dyn_mixed[i]);
-            for (size_t i = 0; i < dyn_other.size() && k < (size_t)B_ro; i++) trajs[k++] = std::move(dyn_other[i]);
-            printf("[MT-GRPO] dyn: %d round(s), %d levels tried, %d mixed groups kept\n",
-                n_rounds, n_rounds * gc.prompts_per_step,
-                n_mixed_groups < gc.prompts_per_step ? n_mixed_groups : gc.prompts_per_step);
+            for (int pi : mixed_groups) {
+                if (k >= (size_t)B_ro) break;
+                for (int g = 0; g < gc.group_size; g++) trajs[k++] = std::move(pool_trajs[(size_t)(pi * gc.group_size + g)]);
+            }
+            for (int pi : other_groups) {
+                if (k >= (size_t)B_ro) break;
+                for (int g = 0; g < gc.group_size; g++) trajs[k++] = std::move(pool_trajs[(size_t)(pi * gc.group_size + g)]);
+            }
+            int n_mixed_kept = ((int)mixed_groups.size() < gc.prompts_per_step) ? (int)mixed_groups.size() : gc.prompts_per_step;
+            printf("[MT-GRPO] dyn: streamed %d/%d groups (%d completed, %d mixed kept)\n",
+                groups_started, max_groups, groups_completed, n_mixed_kept);
+        } else {
+            std::vector<int> step_tasks((size_t)B_ro);
+            std::vector<unsigned char> round_is_replay((size_t)gc.prompts_per_step, 0);
+            if (env.has_curriculum()) env.prefetch_curriculum_samples(gc.prompts_per_step, &cu_rng);
+            for (int pi = 0; pi < gc.prompts_per_step; pi++) {
+                int tidx = sample_one_level(round_is_replay[(size_t)pi]);
+                for (int g = 0; g < gc.group_size; g++) step_tasks[(size_t)(pi * gc.group_size + g)] = tidx;
+            }
+            uint64_t round_seed = (uint64_t)tc.seed + (uint64_t)step * 10007ULL;
+            rollout_multiturn_continuous(gen, tok, env, step_tasks.data(), B_ro, K_ro,
+                T_max, mc.max_turn_tokens, gc.temperature, gc.top_k, gc.top_p, round_seed,
+                mc.thinking != 0, trajs, false, [](int) {});
+            for (int pi = 0; pi < gc.prompts_per_step; pi++) record_group_stats(trajs, pi, round_is_replay[(size_t)pi]);
+            n_prompts_tried = gc.prompts_per_step;
+            if (mc.dyn_rounds == 1) {
+                int n_mixed = 0;
+                for (int pi = 0; pi < gc.prompts_per_step; pi++) if (is_group_mixed(trajs, pi)) n_mixed++;
+                printf("[MT-GRPO] dyn: 1 round(s), %d levels tried, %d mixed groups kept\n",
+                    gc.prompts_per_step, n_mixed);
+            }
         }
         double t_ro = llm_wall_time() - ts0;
         total_rollout_s += t_ro;
@@ -1017,7 +1102,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         }
         if (mc.replay_prob > 0.0f) {
             printf("[MT-GRPO] replay: %d/%d prompts replayed | buffer=%zu (+%d new, -%d dropped)\n",
-                n_replayed, n_rounds * gc.prompts_per_step, replay.size(), n_replay_new, n_replay_drop);
+                n_replayed, n_prompts_tried, replay.size(), n_replay_new, n_replay_drop);
         }
 
         // 3. Compute group-normalized advantages & aggregate Dungeon diagnostics
@@ -1082,7 +1167,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             if (sl <= 0) continue;
             int chosen = -1;
             for (int s = 0; s < (int)slot_used.size(); s++) {
-                if (slot_used[(size_t)s] + sl <= T_max) { chosen = s; break; }
+                if (slot_used[(size_t)s] + sl <= T_train) { chosen = s; break; }
             }
             if (chosen < 0) {
                 chosen = (int)slot_used.size();
@@ -1116,7 +1201,7 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             float adv_b = ro_adv[(size_t)b];
             const auto& toks = trajs[(size_t)b].tokens;
             const auto& msk = trajs[(size_t)b].mask;
-            size_t base = (size_t)s * T_max + off;
+            size_t base = (size_t)s * T_train + off;
             for (int j = 0; j < sl; j++) {
                 h_full_tok[base + j] = toks[(size_t)j];
                 h_full_tgt[base + j] = toks[(size_t)(j + 1)];
@@ -1128,14 +1213,15 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
             }
         }
 
-        // Compute trimmed effective length per microbatch when B_tr==1 (skips trailing pad GEMMs losslessly!)
-        std::vector<int> mb_T_run((size_t)num_packed_mb, T_max);
+        // Compute bucketed effective length per microbatch when B_tr==1
+        std::vector<int> mb_T_run((size_t)num_packed_mb, T_train);
         if (B_tr == 1) {
+            int step_q = (tc.use_cudagraphs != 0 && graph_bucket_q >= 64 && T_train >= graph_bucket_q) ? graph_bucket_q : 64;
             for (int mb = 0; mb < num_packed_mb; mb++) {
                 int used = (mb < num_slots) ? slot_used[(size_t)mb] : 0;
-                int trun = ((used + 63) / 64) * 64;
-                if (trun < 64) trun = 64;
-                if (trun > T_max - 256) trun = T_max;
+                int trun = ((used + step_q - 1) / step_q) * step_q;
+                if (trun < step_q) trun = step_q;
+                if (trun > T_train) trun = T_train;
                 mb_T_run[(size_t)mb] = trun;
             }
         }
@@ -1170,29 +1256,13 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
         bool skip_zero_grad = (!any_nonzero_adv && (!use_kl || opt.step_count == 0));
         bool need_old_lp = (gc.grpo_epochs > 1);
         if (total_valid_toks > 0.0 && !skip_zero_grad) {
-            // 5a. Live-policy old_lp (ONLY needed when grpo_epochs > 1; at ep=1 weights are identical -> ratio==1.0!)
-            if (need_old_lp) {
+            // Ensure CUDA Graphs exist for every active T_run bucket BEFORE training passes (zero mid-epoch grad disruption!)
+            if (tc.use_cudagraphs != 0 && graph_bucket_q >= 64) {
                 for (int mb = 0; mb < num_packed_mb; mb++) {
-                    int n_act = mb_act_cnt[(size_t)mb];
-                    if (n_act == 0) continue;
-                    int T_run = mb_T_run[(size_t)mb];
-                    size_t N_run = (size_t)B_tr * (size_t)T_run;
-                    size_t off = (size_t)mb * N_mb;
-                    int aoff = mb_act_off[(size_t)mb];
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    if (T_run == T_max && fwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, grpo_stream));
-                    else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
-                    model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                        d_olp_all + aoff, n_act, inv_T, grpo_stream);
+                    if (mb_act_cnt[(size_t)mb] > 0) ensure_train_graphs(mb_T_run[(size_t)mb]);
                 }
             }
-
-            // 5b. Reference-policy logprobs
+            // 5a. Reference-policy logprobs (old_lp is captured directly in ep==0 -> eliminates 1 full forward pass!)
             if (d_ref_all) {
                 if (lc.enabled()) m.bypass_lora = true;
                 else m.rebase_params(ref_param_base);
@@ -1203,13 +1273,14 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     size_t N_run = (size_t)B_tr * (size_t)T_run;
                     size_t off = (size_t)mb * N_mb;
                     int aoff = mb_act_off[(size_t)mb];
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    if (T_run == T_max && ref_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(ref_layers_exec, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                    auto git = train_graphs.find(T_run);
+                    if (git != train_graphs.end() && git->second.ref) LLM_CUDA_CHECK(cudaGraphLaunch(git->second.ref, grpo_stream));
                     else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                     model_lm_head_logprobs_active(m, d_act_idx, d_act_tgt, d_act_msk,
                         d_ref_all + aoff, n_act, inv_T, grpo_stream);
@@ -1233,20 +1304,22 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                     size_t N_run = (size_t)B_tr * (size_t)T_run;
                     size_t off = (size_t)mb * N_mb;
                     int aoff = mb_act_off[(size_t)mb];
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos.data() + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt.data() + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_adv, h_act_adv.data() + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
-                    if (T_run == T_max && fwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(fwd_layers_exec, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_tok, h_full_tok + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_doc, h_full_doc + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_pos, h_full_pos + off, N_run * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_idx, h_act_idx + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_tgt, h_act_tgt + aoff, (size_t)n_act * sizeof(int), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_msk, h_act_msk + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                    LLM_CUDA_CHECK(cudaMemcpyAsync(d_act_adv, h_act_adv + aoff, (size_t)n_act * sizeof(float), cudaMemcpyHostToDevice, grpo_stream));
+                    auto git = train_graphs.find(T_run);
+                    if (git != train_graphs.end() && git->second.fwd) LLM_CUDA_CHECK(cudaGraphLaunch(git->second.fwd, grpo_stream));
                     else m.layers_forward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                     model_lm_head_grpo_bwd_active(m, d_act_idx, d_act_tgt, d_act_msk,
-                        need_old_lp ? (d_olp_all + aoff) : nullptr, d_ref_all ? (d_ref_all + aoff) : nullptr,
+                        (need_old_lp && ep > 0) ? (d_olp_all + aoff) : nullptr, d_ref_all ? (d_ref_all + aoff) : nullptr,
                         d_act_adv, d_metrics, n_act, (int)N_run, inv_T, gc.clip_eps, gc.kl_coef,
-                        grad_scale, nullptr, grpo_stream);
-                    if (T_run == T_max && bwd_layers_exec) LLM_CUDA_CHECK(cudaGraphLaunch(bwd_layers_exec, grpo_stream));
+                        grad_scale, nullptr, grpo_stream,
+                        (need_old_lp && ep == 0) ? (d_olp_all + aoff) : nullptr);
+                    if (git != train_graphs.end() && git->second.bwd) LLM_CUDA_CHECK(cudaGraphLaunch(git->second.bwd, grpo_stream));
                     else m.layers_backward(d_tok, B_tr, T_run, grpo_stream, d_doc, d_pos);
                 }
                 gnorm = opt.step(cur_lr, cur_mlr, tc.beta1, tc.beta2, tc.eps,
@@ -1254,6 +1327,11 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
                 LLM_CUDA_CHECK(cudaMemcpyAsync(h_metrics, d_metrics, 3 * sizeof(float), cudaMemcpyDeviceToHost, grpo_stream));
                 LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
             }
+            if (m.is_fp8_lora && lc.enabled()) {
+                m.sync_fp8_merged_lora(grpo_stream);
+                LLM_CUDA_CHECK(cudaStreamSynchronize(grpo_stream));
+            }
+            gen.invalidate_prefix_cache();
         }
         double t_tr = llm_wall_time() - t_tr0;
         total_train_s += t_tr;
@@ -1302,9 +1380,14 @@ static void run_grpo_multiturn(const char* model_path, const char* levels_path, 
     }
 
     free(task_perm);
-    if (fwd_layers_exec) cudaGraphExecDestroy(fwd_layers_exec);
-    if (ref_layers_exec) cudaGraphExecDestroy(ref_layers_exec);
-    if (bwd_layers_exec) cudaGraphExecDestroy(bwd_layers_exec);
+    for (auto& kv : train_graphs) {
+        if (kv.second.fwd) cudaGraphExecDestroy(kv.second.fwd);
+        if (kv.second.ref) cudaGraphExecDestroy(kv.second.ref);
+        if (kv.second.bwd) cudaGraphExecDestroy(kv.second.bwd);
+    }
+    train_graphs.clear();
+    cudaFreeHost(h_full_tok); cudaFreeHost(h_full_doc); cudaFreeHost(h_full_pos);
+    cudaFreeHost(h_act_idx); cudaFreeHost(h_act_tgt); cudaFreeHost(h_act_msk); cudaFreeHost(h_act_adv);
     cudaStreamDestroy(grpo_stream);
     cudaFree(d_tok); cudaFree(d_doc); cudaFree(d_pos);
     cudaFree(d_act_idx); cudaFree(d_act_tgt); cudaFree(d_act_msk); cudaFree(d_act_adv);
@@ -1448,6 +1531,10 @@ static void run_eval_dungeon(const char* model_path, const char* levels_path,
         size_t max_dim = (size_t)(2 * cfg.intermediate_size > cfg.qkv_dim() ? 2 * cfg.intermediate_size : cfg.qkv_dim());
         size_t pf_pad = (size_t)(((K_ro * pf_chunk_T + 15) / 16) * 16);
         m.init_fp8_weights(false, pf_pad * max_dim);
+        if (m.is_fp8_lora && m.lora_cfg.enabled()) {
+            m.sync_fp8_merged_lora(0);
+            LLM_CUDA_CHECK(cudaDeviceSynchronize());
+        }
     }
 
     LLMGenerator gen;

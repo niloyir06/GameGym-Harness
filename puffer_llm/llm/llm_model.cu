@@ -150,6 +150,9 @@ struct LLMModel {
     bool is_qlora = false;
     bool use_fp8 = false;
     bool is_fp8_lora = false;
+    bool fp8_lora_merged = false; // True when fp8_* hold quantize_blk128(W_base + scale*B@A) for zero-LoRA rollout!
+    llm_t* fp8_merge_scratch = nullptr;
+    size_t fp8_merge_scratch_elems = 0;
     LLMFP8Context fp8_ctx;
     llm_t* q_dequant_buf[2] = {nullptr, nullptr}; // Double-buffered BF16/FP32 dequant scratch in QLoRA mode
     size_t q_dequant_elems = 0;
@@ -160,6 +163,7 @@ struct LLMModel {
     LLMLayerWeights* layers = nullptr;
     llm_t* final_norm = nullptr;  // (H,)
     llm_t* lm_head = nullptr;     // (V, H) — aliases embed if tie_word_embeddings==1
+    LLMFP8Weight fp8_lm_head{};   // Block-128 W8A16 FP8 lm_head for rollout decode (when lm_head is frozen!)
     float* rope_inv_freq = nullptr; // (head_dim/2,) exact RoPE inverse frequencies (supports Llama-3.1/3.2 scaling!)
     float  h_rope_inv_freq[128] = {};
 
@@ -210,6 +214,9 @@ struct LLMModel {
     llm_t* d_attn_gate = nullptr; // (N, q_dim) optional (Qwen3.5 gated attention)
     // Shared Gated DeltaNet scratch (allocated once when cfg.has_linear_layers())
     LLMGDNChunkScratch gdn_sc;
+    LLMGDNChunkFwdCache gdn_fwd_cache;
+    std::vector<int> gdn_layer_cache_idx;
+    int gdn_cached_layers = 0;
     int last_lin_layer = -1;
     llm_t* d_gdn_in_all = nullptr;   // (N, in_all_dim) [d_qkv_pre | d_z | d_ba]
     llm_t* d_gdn_conv_out = nullptr; // (N, conv_dim)
@@ -369,12 +376,15 @@ struct LLMModel {
     }
 
     // Unified linear forward/backward dispatch: BF16/FP32 cuBLAS, Block-128 W8A16 FP8-LoRA, dynamic FP8, or 4-bit NF4
+    // When `fp8_lora_merged` is true, merged FP8 weights are ONLY used when `allow_merged_fp8 && !bypass_lora`
+    // (i.e. inside LLMGenerator rollouts), guaranteeing exact unmerged BF16 for training & ref_logp!
     void weight_linear_fwd(const llm_t* X, const llm_t* W, const LLMNF4Weight& qW, llm_t* Y,
             int M, int Out, int In, cudaStream_t stream,
-            const LLMFP8Weight* fW = nullptr, int y_row_cap = 0) const {
+            const LLMFP8Weight* fW = nullptr, int y_row_cap = 0, bool allow_merged_fp8 = false) const {
         (void)y_row_cap;
         if (!is_qlora) {
-            if (is_fp8_lora && fW && fW->data) {
+            bool use_blk_fp8 = is_fp8_lora && fW && fW->data && (!fp8_lora_merged || (allow_merged_fp8 && !bypass_lora));
+            if (use_blk_fp8) {
                 fp8_ctx.linear_w8a16(be, X, *fW, W, Y, M, Out, In, stream);
             } else if (use_fp8) {
                 fp8_ctx.linear_fwd_fp8(be, X, W, Y, M, Out, In, stream);
@@ -414,6 +424,16 @@ struct LLMModel {
         be->linear_bwd_dx(dY, q_dequant_buf[0], dX, M, Out, In, stream);
     }
 
+    // Rollout-only LM head forward: uses Block-128 W8A16 FP8 when lm_head is frozen and B <= LLM_FP8_W8A16_MAX_M
+    // (halves 1.27 GB -> 0.63 GB GDDR6 weight read on Qwen3.5 V=248,320!). Training/KL always uses exact BF16 lm_head.
+    void lm_head_rollout_fwd(const llm_t* h_last, llm_t* logits_out, int B, cudaStream_t stream) const {
+        if (!is_qlora && is_fp8_lora && fp8_lm_head.data && B <= LLM_FP8_W8A16_MAX_M) {
+            fp8_ctx.linear_w8a16(be, h_last, fp8_lm_head, lm_head, logits_out, B, cfg.vocab_size, cfg.hidden_size, stream);
+        } else {
+            be->linear_fwd(h_last, lm_head, logits_out, B, cfg.vocab_size, cfg.hidden_size, stream);
+        }
+    }
+
     // Pre-quantize all frozen base linear layers to Block-128 FP8 E4M3 ONCE for W8A16 decode/rollouts!
     // Zero transposed W^T allocation (saves 3.6 GB VRAM on 4B models) and zero activation quantization!
     void init_fp8_weights(bool need_backward_T = false, size_t min_act_elems = 0) {
@@ -443,6 +463,10 @@ struct LLMModel {
             reg_blk(layers[l].fp8_gate_up, 2 * F,   H);
             reg_blk(layers[l].fp8_down,    H,       F);
         }
+        bool quant_lm_head = (lora_cfg.enabled() || d_lm_head == nullptr) && (cfg.vocab_size % 32 == 0) && (H % LLM_FP8_BLK_SIZE == 0);
+        if (quant_lm_head) {
+            reg_blk(fp8_lm_head, cfg.vocab_size, H);
+        }
         if (fp8_w_alloc.count > 0) {
             fp8_w_alloc.allocate(true);
             for (int l = 0; l < L; l++) {
@@ -456,9 +480,110 @@ struct LLMModel {
                 if (layers[l].fp8_gate_up.data) LLMFP8Context::quantize_weight_blk128(layers[l].fp8_gate_up, layers[l].w_gate_up, 2 * F,   H,     0);
                 if (layers[l].fp8_down.data)    LLMFP8Context::quantize_weight_blk128(layers[l].fp8_down,    layers[l].w_down,    H,       F,     0);
             }
+            if (fp8_lm_head.data) {
+                LLMFP8Context::quantize_weight_blk128(fp8_lm_head, lm_head, cfg.vocab_size, H, 0);
+            }
             LLM_CUDA_CHECK(cudaDeviceSynchronize());
         }
         is_fp8_lora = true;
+        fp8_lora_merged = false;
+    }
+
+    // Merge current LoRA adapters into the Block-128 FP8 rollout weight cache ONCE per GRPO step (~25 ms on 4B!).
+    // Base BF16 weights (`layers[l].w_*`) stay untouched so training gradients & `bypass_lora` ref_logp remain 100% exact.
+    void sync_fp8_merged_lora(cudaStream_t stream = 0) {
+        if (!is_fp8_lora || !lora_cfg.enabled() || !lora || is_qlora) {
+            fp8_lora_merged = false;
+            return;
+        }
+        int L = cfg.num_layers, H = cfg.hidden_size, F = cfg.intermediate_size;
+        int q_dim = cfg.q_dim(), q_proj_dim = cfg.q_proj_dim(), kv_dim = cfg.kv_dim(), qkv_dim = cfg.qkv_dim();
+        int conv_dim = cfg.lin_conv_dim(), val_dim = cfg.lin_val_dim(), in_all_dim = cfg.lin_in_all_dim();
+        int r = lora_cfg.rank;
+        float sc = lora_cfg.scale();
+
+        size_t need = (size_t)2 * F * H;
+        if ((size_t)H * F > need) need = (size_t)H * F;
+        if ((size_t)qkv_dim * H > need) need = (size_t)qkv_dim * H;
+        if ((size_t)H * q_dim > need) need = (size_t)H * q_dim;
+        if (cfg.has_linear_layers()) {
+            if ((size_t)in_all_dim * H > need) need = (size_t)in_all_dim * H;
+            if ((size_t)H * val_dim > need) need = (size_t)H * val_dim;
+        }
+        if (fp8_merge_scratch_elems < need) {
+            if (fp8_merge_scratch) { cudaFree(fp8_merge_scratch); fp8_merge_scratch = nullptr; }
+            LLM_CUDA_CHECK(cudaMalloc(&fp8_merge_scratch, need * sizeof(llm_t)));
+            fp8_merge_scratch_elems = need;
+        }
+
+        auto merge_one = [&](LLMFP8Weight& fW, const llm_t* W_base, int rows, int cols,
+                             int n_slices, const int* row_offs, const int* out_rows,
+                             const llm_t* const* As, const llm_t* const* Bs) {
+            if (!fW.data) return;
+            LLM_CUDA_CHECK(cudaMemcpyAsync(fp8_merge_scratch, W_base,
+                (size_t)rows * (size_t)cols * sizeof(llm_t), cudaMemcpyDeviceToDevice, stream));
+            for (int s = 0; s < n_slices; s++) {
+                if (As[s] && Bs[s] && out_rows[s] > 0) {
+                    // W_merged[row_off..row_off+out_rows, :] += sc * B (out_rows, r) @ A (r, cols)
+                    be->gemm_ex(false, false, out_rows[s], cols, r,
+                        Bs[s], r, As[s], cols,
+                        fp8_merge_scratch + (size_t)row_offs[s] * (size_t)cols, cols,
+                        stream, sc, 1.0f);
+                }
+            }
+            LLMFP8Context::quantize_weight_blk128(fW, fp8_merge_scratch, rows, cols, stream);
+        };
+
+        for (int l = 0; l < L; l++) {
+            const LLMLoRALayer& lo = lora[l];
+            if (cfg.is_linear_layer(l)) {
+                const llm_t* Aiq = lo.A_in_qkvz ? lo.A_in_qkvz : lo.A_in_qkv;
+                const llm_t* Aiz = lo.A_in_qkvz ? (lo.A_in_qkvz + (size_t)r * H) : lo.A_in_z;
+                int offs_in[2] = {0, conv_dim};
+                int outs_in[2] = {conv_dim, val_dim};
+                const llm_t* As_in[2] = {Aiq, Aiz};
+                const llm_t* Bs_in[2] = {lo.B_in_qkv, lo.B_in_z};
+                merge_one(layers[l].fp8_in_all, layers[l].w_in_all, in_all_dim, H,
+                          2, offs_in, outs_in, As_in, Bs_in);
+
+                int off0 = 0, out_h = H;
+                const llm_t* Ao_p = lo.A_out;
+                const llm_t* Bo_p = lo.B_out;
+                merge_one(layers[l].fp8_out_proj, layers[l].w_out_proj, H, val_dim,
+                          1, &off0, &out_h, &Ao_p, &Bo_p);
+            } else {
+                const llm_t* Aq = lo.Aqkv ? lo.Aqkv : lo.Aq;
+                const llm_t* Ak = lo.Aqkv ? (lo.Aqkv + (size_t)r * H) : lo.Ak;
+                const llm_t* Av = lo.Aqkv ? (lo.Aqkv + (size_t)2 * r * H) : lo.Av;
+                int offs_qkv[3] = {0, q_proj_dim, q_proj_dim + kv_dim};
+                int outs_qkv[3] = {q_proj_dim, kv_dim, kv_dim};
+                const llm_t* As_qkv[3] = {Aq, Ak, Av};
+                const llm_t* Bs_qkv[3] = {lo.Bq, lo.Bk, lo.Bv};
+                merge_one(layers[l].fp8_qkv, layers[l].w_qkv, qkv_dim, H,
+                          3, offs_qkv, outs_qkv, As_qkv, Bs_qkv);
+
+                int off0 = 0, out_h = H;
+                const llm_t* Ao_p = lo.Ao;
+                const llm_t* Bo_p = lo.Bo;
+                merge_one(layers[l].fp8_o, layers[l].w_o, H, q_dim,
+                          1, &off0, &out_h, &Ao_p, &Bo_p);
+            }
+            const llm_t* Ag = lo.Agu ? lo.Agu : lo.Ag;
+            const llm_t* Au = lo.Agu ? (lo.Agu + (size_t)r * H) : lo.Au;
+            int offs_gu[2] = {0, F};
+            int outs_gu[2] = {F, F};
+            const llm_t* As_gu[2] = {Ag, Au};
+            const llm_t* Bs_gu[2] = {lo.Bg, lo.Bu};
+            merge_one(layers[l].fp8_gate_up, layers[l].w_gate_up, 2 * F, H,
+                      2, offs_gu, outs_gu, As_gu, Bs_gu);
+
+            int off0 = 0, out_h = H;
+            const llm_t* Ad_p = lo.Ad;
+            const llm_t* Bd_p = lo.Bd;
+            merge_one(layers[l].fp8_down, layers[l].w_down, H, F,
+                      1, &off0, &out_h, &Ad_p, &Bd_p);
+        }
+        fp8_lora_merged = true;
     }
 
     // Rebase all parameter pointers to an alternate contiguous weight buffer (e.g. frozen ref policy in full-weight GRPO!)
@@ -838,6 +963,36 @@ struct LLMModel {
             act_alloc.reg(&lora_dtmp, N * 7 * lora_cfg.rank);
         }
         act_alloc.allocate(true);
+
+        // T2: Auto-budget per-layer GDN chunk forward cache into spare VRAM (eliminates backward GDN recompute!)
+        gdn_layer_cache_idx.assign((size_t)L, -1);
+        gdn_cached_layers = 0;
+        if (cfg.has_linear_layers() && stored_layers > 0 && keep_layers_arg != 0) {
+            std::vector<int> eligible;
+            for (int l = 0; l < stored_layers; l++) {
+                if (cfg.is_linear_layer(l) && l != last_lin_layer) eligible.push_back(l);
+            }
+            if (!eligible.empty()) {
+                size_t free_vram = 0, total_vram = 0;
+                cudaMemGetInfo(&free_vram, &total_vram);
+                size_t opt_est_bytes = lora_cfg.enabled()
+                    ? (lora_param_alloc.total_bytes * (LLM_USE_BF16 ? 6ull : 3ull))
+                    : (param_alloc.total_bytes * (LLM_USE_BF16 ? 6ull : 3ull));
+                size_t safety_bytes = 2200ull * 1024ull * 1024ull;
+                size_t overhead = opt_est_bytes + safety_bytes + extra_reserve_bytes;
+                size_t avail = (free_vram > overhead) ? (free_vram - overhead) : 0;
+                size_t slot_bytes = LLMGDNChunkFwdCache::bytes_per_slot(B, T, nv, dk, dv);
+                int n_fit = (slot_bytes > 0) ? (int)(avail / slot_bytes) : 0;
+                if (n_fit > (int)eligible.size()) n_fit = (int)eligible.size();
+                if (n_fit > 0) {
+                    gdn_fwd_cache.init(n_fit, B, T, nv, dk, dv);
+                    for (int i = 0; i < n_fit; i++) {
+                        gdn_layer_cache_idx[(size_t)eligible[(size_t)i]] = i;
+                    }
+                    gdn_cached_layers = n_fit;
+                }
+            }
+        }
     }
 
     void zero_grads(cudaStream_t stream) {
@@ -1164,6 +1319,14 @@ struct LLMModel {
         be->gemm_ex(false, true, M, Out, r, hbuf, r, B, r, Y + col_off, ld_Y, stream, sc, 1.0f);
     }
 
+    void lora_dw_f32(int Out, int In, int M, const llm_t* A, int lda, const llm_t* B, int ldb,
+            float* C, int ldc, cudaStream_t stream, float alpha, float beta) {
+#if !defined(LLM_PRECISION_FLOAT)
+        if (llm_try_lora_dw_f32(be, Out, In, M, A, lda, B, ldb, C, ldc, stream, alpha, beta)) return;
+#endif
+        be->gemm_ex_dw_f32out(true, false, Out, In, M, A, lda, B, ldb, C, ldc, stream, alpha, beta);
+    }
+
     void lora_single_bwd(const llm_t* dY, const llm_t* X, const llm_t* H_cache,
             const llm_t* A, const llm_t* B, float* dA, float* dB, llm_t* dX, llm_t* dtmp,
             int M, int Out, int In, int ld_dY, int col_off, bool need_dx, cudaStream_t stream) {
@@ -1177,10 +1340,10 @@ struct LLMModel {
         }
         // FP32 dB runs concurrently on dw_stream while main stream computes dH & dX!
         be->dw_fork(stream);
-        be->gemm_ex_dw_f32out(true, false, Out, r, M, dY + col_off, ld_dY, hbuf, r, dB, r, stream, sc, 1.0f);
+        lora_dw_f32(Out, r, M, dY + col_off, ld_dY, hbuf, r, dB, r, stream, sc, 1.0f);
         be->gemm_ex(false, false, M, r, Out, dY + col_off, ld_dY, B, r, dtmp, r, stream, sc, 0.0f);
         be->dw_fork(stream);
-        be->gemm_ex_dw_f32out(true, false, r, In, M, dtmp, r, X, In, dA, In, stream, 1.0f, 1.0f);
+        lora_dw_f32(r, In, M, dtmp, r, X, In, dA, In, stream, 1.0f, 1.0f);
         if (need_dx) {
             be->gemm_ex(false, false, M, In, r, dtmp, r, A, In, dX, In, stream, 1.0f, 1.0f);
         }
@@ -1220,16 +1383,16 @@ struct LLMModel {
             }
             // FP32 dBq, dBk, dBv run concurrently on dw_stream!
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, q_dim,  r, M, dY_qkv + 0,              qkv_dim, hbuf + 0,     3 * r, dlo.Bq, r, stream, sc, 1.0f);
-            be->gemm_ex_dw_f32out(true, false, kv_dim, r, M, dY_qkv + q_dim,          qkv_dim, hbuf + r,     3 * r, dlo.Bk, r, stream, sc, 1.0f);
-            be->gemm_ex_dw_f32out(true, false, kv_dim, r, M, dY_qkv + q_dim + kv_dim, qkv_dim, hbuf + 2 * r, 3 * r, dlo.Bv, r, stream, sc, 1.0f);
+            lora_dw_f32(q_dim,  r, M, dY_qkv + 0,              qkv_dim, hbuf + 0,     3 * r, dlo.Bq, r, stream, sc, 1.0f);
+            lora_dw_f32(kv_dim, r, M, dY_qkv + q_dim,          qkv_dim, hbuf + r,     3 * r, dlo.Bk, r, stream, sc, 1.0f);
+            lora_dw_f32(kv_dim, r, M, dY_qkv + q_dim + kv_dim, qkv_dim, hbuf + 2 * r, 3 * r, dlo.Bv, r, stream, sc, 1.0f);
             // dH_qkv (M, 3*r) packed directly into dedicated dtmp slice
             be->gemm_ex(false, false, M, r, q_dim,  dY_qkv + 0,              qkv_dim, lo.Bq, r, dtmp + 0,     3 * r, stream, sc, 0.0f);
             be->gemm_ex(false, false, M, r, kv_dim, dY_qkv + q_dim,          qkv_dim, lo.Bk, r, dtmp + r,     3 * r, stream, sc, 0.0f);
             be->gemm_ex(false, false, M, r, kv_dim, dY_qkv + q_dim + kv_dim, qkv_dim, lo.Bv, r, dtmp + 2 * r, 3 * r, stream, sc, 0.0f);
             // Fused FP32 dAqkv on dw_stream concurrent with fused dX on main stream!
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, 3 * r, H, M, dtmp, 3 * r, X, H, dlo.Aqkv, H, stream, 1.0f, 1.0f);
+            lora_dw_f32(3 * r, H, M, dtmp, 3 * r, X, H, dlo.Aqkv, H, stream, 1.0f, 1.0f);
             if (need_dx) {
                 be->gemm_ex(false, false, M, H, 3 * r, dtmp, 3 * r, lo.Aqkv, H, dX, H, stream, 1.0f, 1.0f);
             }
@@ -1269,12 +1432,12 @@ struct LLMModel {
                 hbuf = lora_tmp;
             }
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, F, r, M, dY_gu + 0, 2 * F, hbuf + 0, 2 * r, dlo.Bg, r, stream, sc, 1.0f);
-            be->gemm_ex_dw_f32out(true, false, F, r, M, dY_gu + F, 2 * F, hbuf + r, 2 * r, dlo.Bu, r, stream, sc, 1.0f);
+            lora_dw_f32(F, r, M, dY_gu + 0, 2 * F, hbuf + 0, 2 * r, dlo.Bg, r, stream, sc, 1.0f);
+            lora_dw_f32(F, r, M, dY_gu + F, 2 * F, hbuf + r, 2 * r, dlo.Bu, r, stream, sc, 1.0f);
             be->gemm_ex(false, false, M, r, F, dY_gu + 0, 2 * F, lo.Bg, r, dtmp + 0, 2 * r, stream, sc, 0.0f);
             be->gemm_ex(false, false, M, r, F, dY_gu + F, 2 * F, lo.Bu, r, dtmp + r, 2 * r, stream, sc, 0.0f);
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, 2 * r, H, M, dtmp, 2 * r, X, H, dlo.Agu, H, stream, 1.0f, 1.0f);
+            lora_dw_f32(2 * r, H, M, dtmp, 2 * r, X, H, dlo.Agu, H, stream, 1.0f, 1.0f);
             be->gemm_ex(false, false, M, H, 2 * r, dtmp, 2 * r, lo.Agu, H, dX, H, stream, 1.0f, 1.0f);
         } else {
             lora_single_bwd(dY_gu, X, nullptr, lo.Ag, lo.Bg, dlo.Ag, dlo.Bg, dX, dtmp,         M, F, H, 2 * F, 0, true, stream);
@@ -1311,12 +1474,12 @@ struct LLMModel {
                 hbuf = lora_tmp;
             }
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, conv_dim, r, M, dY_all + 0,        in_all_dim, hbuf + 0, 2 * r, dlo.B_in_qkv, r, stream, sc, 1.0f);
-            be->gemm_ex_dw_f32out(true, false, val_dim,  r, M, dY_all + conv_dim, in_all_dim, hbuf + r, 2 * r, dlo.B_in_z,   r, stream, sc, 1.0f);
+            lora_dw_f32(conv_dim, r, M, dY_all + 0,        in_all_dim, hbuf + 0, 2 * r, dlo.B_in_qkv, r, stream, sc, 1.0f);
+            lora_dw_f32(val_dim,  r, M, dY_all + conv_dim, in_all_dim, hbuf + r, 2 * r, dlo.B_in_z,   r, stream, sc, 1.0f);
             be->gemm_ex(false, false, M, r, conv_dim, dY_all + 0,        in_all_dim, lo.B_in_qkv, r, dtmp + 0, 2 * r, stream, sc, 0.0f);
             be->gemm_ex(false, false, M, r, val_dim,  dY_all + conv_dim, in_all_dim, lo.B_in_z,   r, dtmp + r, 2 * r, stream, sc, 0.0f);
             be->dw_fork(stream);
-            be->gemm_ex_dw_f32out(true, false, 2 * r, H, M, dtmp, 2 * r, X, H, dlo.A_in_qkvz, H, stream, 1.0f, 1.0f);
+            lora_dw_f32(2 * r, H, M, dtmp, 2 * r, X, H, dlo.A_in_qkvz, H, stream, 1.0f, 1.0f);
             if (need_dx) {
                 be->gemm_ex(false, false, M, H, 2 * r, dtmp, 2 * r, lo.A_in_qkvz, H, dX, H, stream, 1.0f, 1.0f);
             }
@@ -1515,9 +1678,16 @@ struct LLMModel {
         for (int l = 0; l < L; l++) {
             int slot = (l < stored_layers) ? l : stored_layers;
             const LLMNF4Weight* next_q = (async_nf4 && l + 1 < L) ? &layer_first_q(l + 1) : nullptr;
+            bool gdn_cached = cfg.is_linear_layer(l) && l < (int)gdn_layer_cache_idx.size() && gdn_layer_cache_idx[l] >= 0;
+            if (cfg.is_linear_layer(l)) {
+                if (gdn_cached) gdn_sc.bind_fwd(gdn_fwd_cache.slots[(size_t)gdn_layer_cache_idx[l]]);
+                else            gdn_sc.restore_default_fwd();
+            }
+            bool save_ckpt = (gdn_cached || l == last_lin_layer) && !bypass_lora;
             layer_forward(l, x_in[l], x_in[l + 1], acts[slot], B, T, stream, doc_ids_d, pos_ids_d,
-                async_nf4, next_q, l == last_lin_layer);
+                async_nf4, next_q, save_ckpt);
         }
+        if (cfg.has_linear_layers()) gdn_sc.restore_default_fwd();
 
         launch_llm_rmsnorm_fwd(h_final, inv_rms_final, x_in[L], final_norm, N, H, cfg.rms_norm_eps, stream, cfg.norm_add_one);
     }
@@ -1585,6 +1755,7 @@ struct LLMModel {
             // Layer L-1 already sits in acts[stored_layers] from layers_forward -> skip recompute for l == L-1!
             bool need_recompute = (l >= stored_layers && l < L - 1);
             if (need_recompute) {
+                if (cfg.has_linear_layers()) gdn_sc.restore_default_fwd();
                 layer_forward(l, x_in[l], tmp_h, a, B, T, stream, doc_ids_d, pos_ids_d, false, nullptr, true);
                 // After layer_forward with async_nf4, q_dequant_buf[1] ALREADY holds w.q_down!
             }
@@ -1652,8 +1823,14 @@ struct LLMModel {
                         lora_grads[l].A_out, lora_grads[l].B_out, d_gdn_o_normed, dtmp_o, N, H, val_dim, H, 0, true, stream);
                 }
 
-                // 2. Refresh shared GDN chunk forward intermediates & S_ckpt (SKIP if already live from recompute or last_lin_layer!)
-                if (!need_recompute && l != last_lin_layer) {
+                // 2. Bind cached GDN forward state if stored (0 recompute!), else refresh shared scratch
+                bool gdn_cached = (!need_recompute) && l < (int)gdn_layer_cache_idx.size() && gdn_layer_cache_idx[l] >= 0;
+                if (gdn_cached) {
+                    gdn_sc.bind_fwd(gdn_fwd_cache.slots[(size_t)gdn_layer_cache_idx[l]]);
+                } else {
+                    gdn_sc.restore_default_fwd();
+                }
+                if (!gdn_cached && !need_recompute && l != last_lin_layer) {
                     launch_llm_gdn_chunk_fwd(be, gdn_sc, a.gdn_conv_out, gdn_ba_ptr, w.gdn_A_log, w.gdn_dt_bias,
                         doc_ids_d, B, T, nk, nv, dk, dv, true, nullptr, stream, in_all_dim);
                 }
@@ -1814,6 +1991,7 @@ struct LLMModel {
         }
 
         // Embedding backward directly into FP32 d_embed_f32 (tied d_lm_head already accumulated into d_embed_f32!)
+        if (cfg.has_linear_layers()) gdn_sc.restore_default_fwd();
         if (d_embed_f32) {
             llm_embed_bwd_f32_kernel<<<llm_grid((long)N * H), LLM_BLOCK_SIZE, 0, stream>>>(
                 d_embed_f32, grad_buf[ping], tokens_d, N, H);
@@ -1871,6 +2049,8 @@ struct LLMModel {
             if (ev_dq_free[i])  { cudaEventDestroy(ev_dq_free[i]);  ev_dq_free[i]  = nullptr; }
         }
         if (dq_stream) { cudaStreamDestroy(dq_stream); dq_stream = nullptr; }
+        if (fp8_merge_scratch) { cudaFree(fp8_merge_scratch); fp8_merge_scratch = nullptr; fp8_merge_scratch_elems = 0; }
+        gdn_fwd_cache.free_all();
         gdn_sc.free_all();
         fp8_ctx.free_all();
         fp8_w_alloc.free_all();
