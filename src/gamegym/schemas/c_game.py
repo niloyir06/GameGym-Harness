@@ -199,21 +199,53 @@ def compile_puffer_rl(
     puffer_transformer_dir: Path | None = None,
     arch: str | None = None,
     timeout_sec: int = 240,
+    docker_image: str | None = None,
 ) -> Path:
-    """Compile `game_core.h` into a standalone headless PufferLib-Transformer CUDA binary."""
+    """Compile `game_core.h` into a standalone headless PufferLib-Transformer CUDA binary.
+
+    When `docker_image` is provided, compiles inside that container image so CUDA/NCCL/glibc
+    shared libraries match the Phase B container runtime ABI 100%.
+    """
     core_path = Path(game_core_h).resolve()
     if not core_path.is_file():
         raise FileNotFoundError(f"Missing game_core.h: {core_path}")
-    pt_dir = (puffer_transformer_dir or default_puffer_transformer_dir()).resolve()
-    build_sh = pt_dir / "build_gamegym.sh"
-    if not build_sh.is_file():
-        raise FileNotFoundError(f"Missing build_gamegym.sh: {build_sh}")
 
     out_path = Path(out_bin).resolve()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    cmd = ["bash", str(build_sh), str(core_path), str(out_path)]
-    if arch:
-        cmd.append(f"--arch={arch}")
+
+    if docker_image:
+        user_flags: list[str] = []
+        if hasattr(os, "getuid") and hasattr(os, "getgid"):
+            user_flags = ["-u", f"{os.getuid()}:{os.getgid()}", "-e", "HOME=/tmp"]
+        eff_arch = arch or "sm_89"
+        if eff_arch == "native":
+            eff_arch = "sm_89"
+        cmd = [
+            "docker",
+            "run",
+            "--rm",
+            "--init",
+            *user_flags,
+            "--entrypoint",
+            "bash",
+            "-v",
+            f"{core_path.parent}:/in_game:ro",
+            "-v",
+            f"{out_path.parent}:/out_bin",
+            docker_image,
+            "/opt/gamegym/puffer_transformer/build_gamegym.sh",
+            f"/in_game/{core_path.name}",
+            f"/out_bin/{out_path.name}",
+            f"--arch={eff_arch}",
+        ]
+    else:
+        pt_dir = (puffer_transformer_dir or default_puffer_transformer_dir()).resolve()
+        build_sh = pt_dir / "build_gamegym.sh"
+        if not build_sh.is_file():
+            raise FileNotFoundError(f"Missing build_gamegym.sh: {build_sh}")
+        cmd = ["bash", str(build_sh), str(core_path), str(out_path)]
+        if arch:
+            cmd.append(f"--arch={arch}")
 
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_sec)
     if proc.returncode != 0 or not out_path.is_file():

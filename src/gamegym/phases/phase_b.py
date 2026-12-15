@@ -202,13 +202,14 @@ def run_phase_b(
                 f"trainer='puffer-transformer' requires a dual-interface game with game_core.h in {locked_game}"
             )
         pt_dir = (puffer_transformer_dir or default_puffer_transformer_dir()).resolve()
-        puffer_rl_bin = run_dir / "locked" / "puffer_rl"
+        puffer_rl_bin = run_dir / "locked" / ("puffer_rl_docker" if docker_image else "puffer_rl")
         if not puffer_rl_bin.is_file():
             compile_puffer_rl(
                 game_core_h=locked_game / "game_core.h",
                 out_bin=puffer_rl_bin,
                 puffer_transformer_dir=pt_dir,
                 arch=rl_arch,
+                docker_image=docker_image,
             )
             try:
                 puffer_rl_bin.chmod(0o555)
